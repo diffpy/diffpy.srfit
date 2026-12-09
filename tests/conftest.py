@@ -5,7 +5,16 @@ import sys
 from functools import lru_cache
 
 import pytest
-from numpy import arange, array, exp, full_like, linspace, pi, sin
+from numpy import (
+    arange,
+    array,
+    column_stack,
+    exp,
+    full_like,
+    linspace,
+    pi,
+    sin,
+)
 
 import diffpy.srfit.equation.literals as literals
 from diffpy.srfit import (
@@ -709,3 +718,234 @@ def linear_recipe():
     recipe.A.set_value(2.0)
     recipe.B.set_value(1.0)
     return recipe
+
+
+class GaussianGenerator(ProfileGenerator):
+    """Calculate a Gaussian peak, A*exp(-0.5*(x - x0)**2 / sigma**2).
+
+    It counts its calculations in ``call_count`` and records the width
+    of each in ``calculated_sigmas``. It gives no derivatives, so
+    FitRecipe.compute_jacobian falls back to finite differences for its
+    Parameters A, x0 and sigma.
+    """
+
+    def __init__(self, name="gaussian"):
+        ProfileGenerator.__init__(self, name)
+        self._new_parameter("A", 1.0)
+        self._new_parameter("x0", 0.0)
+        self._new_parameter("sigma", 1.0)
+        self.call_count = 0
+        self.calculated_sigmas = []
+
+    def __call__(self, x):
+        self.call_count += 1
+        self.calculated_sigmas.append(self.sigma.value)
+        peak = self.A.value * self._get_shape(x)
+        return peak
+
+    def _get_shape(self, x):
+        shape = exp(-0.5 * (x - self.x0.value) ** 2 / self.sigma.value**2)
+        return shape
+
+
+class GaussianGeneratorWithDerivatives(GaussianGenerator):
+    """Calculate a Gaussian peak and give its derivatives with respect
+    to A, x0 and sigma."""
+
+    def compute_derivatives(self, x, parameters):
+        shape = self._get_shape(x)
+        distance = x - self.x0.value
+        width = self.sigma.value
+        all_derivatives = {
+            self.A: shape,
+            self.x0: self.A.value * shape * distance / width**2,
+            self.sigma: self.A.value * shape * distance**2 / width**3,
+        }
+        derivatives = {}
+        for parameter in parameters:
+            derivatives[parameter] = all_derivatives[parameter]
+        return derivatives
+
+
+class GaussianGeneratorWithAmplitudeDerivative(GaussianGenerator):
+    """Calculate a Gaussian peak and give its derivative with respect to
+    A only."""
+
+    def compute_derivatives(self, x, parameters):
+        derivatives = {}
+        if self.A in parameters:
+            derivatives[self.A] = self._get_shape(x)
+        return derivatives
+
+
+def _build_gaussian_peak_recipe(generator):
+    """Return a recipe fitting ``scale * gaussian + background`` with
+    the generator.
+
+    The data are a Gaussian peak of height 2, centre 0.1 and width 0.4 on
+    a background of 0.3, on 41 points in [-2, 2] with uncertainties of
+    0.05. The variables ``scale = 1.8`` and ``background = 0.25`` are
+    added, and the default PrintFitHook is silenced.
+    """
+    x = linspace(-2, 2, 41)
+    y = 2.0 * exp(-0.5 * (x - 0.1) ** 2 / 0.4**2) + 0.3
+    profile = Profile()
+    profile.set_observed_profile(x, y, full_like(x, 0.05))
+    contribution = FitContribution("peak")
+    contribution.set_profile(profile)
+    contribution.add_profile_generator(generator)
+    contribution.set_equation("scale * gaussian + background")
+    recipe = FitRecipe()
+    recipe.fithooks[0].verbose = 0
+    recipe.add_contribution(contribution)
+    recipe.add_variable(contribution.scale, 1.8)
+    recipe.add_variable(contribution.background, 0.25)
+    return recipe
+
+
+@pytest.fixture
+def gaussian_peak_recipe():
+    """Return the Gaussian peak recipe with a generator that gives its
+    derivatives.
+
+    The free variables are ``scale = 1.8``, ``background = 0.25``,
+    ``center = 0`` (the generator's x0) and ``width = 0.5`` (its sigma).
+    The generator's amplitude A stays at 1.
+    """
+    generator = GaussianGeneratorWithDerivatives()
+    recipe = _build_gaussian_peak_recipe(generator)
+    recipe.add_variable(generator.x0, 0.0, name="center")
+    recipe.add_variable(generator.sigma, 0.5, name="width")
+    return recipe
+
+
+@pytest.fixture
+def gaussian_peak_recipe_without_derivatives():
+    """Return the Gaussian peak recipe of ``gaussian_peak_recipe``, with
+    a generator that gives no derivatives."""
+    generator = GaussianGenerator()
+    recipe = _build_gaussian_peak_recipe(generator)
+    recipe.add_variable(generator.x0, 0.0, name="center")
+    recipe.add_variable(generator.sigma, 0.5, name="width")
+    return recipe
+
+
+@pytest.fixture
+def gaussian_peak_recipe_with_amplitude_derivative():
+    """Return the Gaussian peak recipe with a generator that gives only
+    its amplitude's derivative.
+
+    The free variables are those of ``gaussian_peak_recipe`` and
+    ``amplitude = 1`` (the generator's A).
+    """
+    generator = GaussianGeneratorWithAmplitudeDerivative()
+    recipe = _build_gaussian_peak_recipe(generator)
+    recipe.add_variable(generator.A, 1.0, name="amplitude")
+    recipe.add_variable(generator.x0, 0.0, name="center")
+    recipe.add_variable(generator.sigma, 0.5, name="width")
+    return recipe
+
+
+@pytest.fixture
+def gaussian_peak_recipe_with_constrained_width():
+    """Return the Gaussian peak recipe with the generator's width
+    constrained to ``2 * w + 0.1``.
+
+    The free variables are ``scale``, ``background``, ``center = 0`` and
+    the new variable ``w = 0.2``, so the width starts at 0.5.
+    """
+    generator = GaussianGeneratorWithDerivatives()
+    recipe = _build_gaussian_peak_recipe(generator)
+    recipe.add_variable(generator.x0, 0.0, name="center")
+    recipe.create_new_variable("w", 0.2)
+    recipe.add_constraint(generator.sigma, "2 * w + 0.1")
+    return recipe
+
+
+@pytest.fixture
+def gaussian_peak_recipe_with_chained_constraints():
+    """Return the Gaussian peak recipe with the generator's centre
+    constrained through another constrained parameter.
+
+    The centre is ``offset + c``, and ``offset`` is itself constrained to
+    ``0.5 * c + 0.01``, so the centre is ``1.5 * c + 0.01``. The free
+    variables are ``scale``, ``background``, ``width = 0.5`` and the new
+    variable ``c = 0.02``.
+    """
+    generator = GaussianGeneratorWithDerivatives()
+    recipe = _build_gaussian_peak_recipe(generator)
+    recipe.add_variable(generator.sigma, 0.5, name="width")
+    recipe.create_new_variable("c", 0.02)
+    recipe.create_new_variable("offset", 0.0)
+    recipe.add_constraint("offset", "0.5 * c + 0.01")
+    recipe.add_constraint(generator.x0, "offset + c")
+    return recipe
+
+
+@pytest.fixture
+def gaussian_peak_recipe_with_relative_residual(gaussian_peak_recipe):
+    """Return ``gaussian_peak_recipe`` with the relative residual
+    equation "resv", (eq - y) / sum(y**2)**0.5."""
+    gaussian_peak_recipe.peak.set_residual_equation("resv")
+    return gaussian_peak_recipe
+
+
+def _damp(x, k):
+    damping = exp(-k * x**2)
+    return damping
+
+
+@pytest.fixture
+def gaussian_peak_recipe_with_python_function():
+    """Return the Gaussian peak recipe whose peak is multiplied by a
+    registered Python function, ``damping = exp(-k * x**2)``.
+
+    The equation is ``scale * gaussian * damping + background``, and the
+    free variables are those of ``gaussian_peak_recipe`` and ``k =
+    0.1``.
+    """
+    generator = GaussianGeneratorWithDerivatives()
+    recipe = _build_gaussian_peak_recipe(generator)
+    contribution = recipe.peak
+    contribution.register_function(_damp, name="damping", argnames=["x", "k"])
+    contribution.set_equation("scale * gaussian * damping + background")
+    recipe.add_variable(generator.x0, 0.0, name="center")
+    recipe.add_variable(generator.sigma, 0.5, name="width")
+    recipe.add_variable(contribution.k, 0.1)
+    return recipe
+
+
+@pytest.fixture
+def gaussian_peak_recipe_with_broken_restraint(gaussian_peak_recipe):
+    """Return ``gaussian_peak_recipe`` with the width restrained to [0.1,
+    0.3], scaled by the chi^2, so the starting width of 0.5 breaks it."""
+    gaussian_peak_recipe.add_soft_bounds(
+        "width", lower_bound=0.1, upper_bound=0.3, scaled=True
+    )
+    return gaussian_peak_recipe
+
+
+@pytest.fixture
+def compute_finite_difference_jacobian():
+    """Return a function that computes a recipe's Jacobian by central
+    differences of its residual, at the recipe's current values."""
+
+    def _compute_finite_difference_jacobian(recipe):
+        values = array(recipe.get_values(), dtype=float)
+        columns = []
+        for index in range(len(values)):
+            step = 1e-6 * max(1.0, abs(values[index]))
+            forward_values = values.copy()
+            forward_values[index] += step
+            backward_values = values.copy()
+            backward_values[index] -= step
+            column = (
+                recipe.residual(forward_values)
+                - recipe.residual(backward_values)
+            ) / (2 * step)
+            columns.append(column)
+        recipe.residual(values)
+        jacobian = column_stack(columns)
+        return jacobian
+
+    return _compute_finite_difference_jacobian

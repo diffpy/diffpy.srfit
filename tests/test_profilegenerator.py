@@ -90,3 +90,21 @@ def test_pickling(generator_and_profile):
     actual_call_value = unpickled_generator(3 * profile.x)
     expected_call_value = 3 * profile.x
     assert array_equal(actual_call_value, expected_call_value)
+
+
+def test_compute_derivatives_not_overridden(
+    gaussian_peak_recipe_without_derivatives,
+):
+    # Test the derivatives of a generator that doesn't override
+    # compute_derivatives
+    # C1: A user's Gaussian generator only overrides __call__, and its
+    # derivatives are asked for its amplitude, centre and width.
+    # Expected: It gives no derivatives (an empty dict), so FitRecipe
+    # differentiates its Parameters by finite differences.
+    generator = gaussian_peak_recipe_without_derivatives.peak.gaussian
+    parameters = [generator.A, generator.x0, generator.sigma]
+    actual_derivatives = generator.compute_derivatives(
+        arange(0, 1, 0.1), parameters
+    )
+    expected_derivatives = {}
+    assert actual_derivatives == expected_derivatives

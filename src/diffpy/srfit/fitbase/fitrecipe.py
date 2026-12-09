@@ -536,11 +536,8 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
             ]
         )
 
-        # Calculate the point-average chi^2 over the points with weight
-        unweighted_count = 0
-        for con in self._contributions.values():
-            unweighted_count += np.count_nonzero(np.isinf(con.profile.dy))
-        w = np.dot(chiv, chiv) / (len(chiv) - unweighted_count)
+        weighted_point_count = len(chiv) - self._get_unweighted_point_count()
+        w = np.dot(chiv, chiv) / weighted_point_count
         # Now we must append the restraints
         penalties = [np.sqrt(res.penalty(w)) for res in self._restraintlist]
         chiv = np.concatenate([chiv, penalties])
@@ -611,15 +608,15 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
         Pass this method to ``scipy.optimize.least_squares`` as ``jac``
         with ``residual`` as the function to minimize. The derivatives
         are built by the chain rule through the constraints, the
-        contribution and residual equations and the contribution
-        weights, from the derivatives that ProfileGenerators give in
-        ``compute_derivatives``. A variable whose derivative can't be
-        built that way is differentiated by a forward difference of
-        ``residual``, stepped away from any bound it is at. This is the
-        case for a variable that reaches a generator without its
-        derivative, a Calculator, an operation with no derivative rule
-        (such as ``convolve`` or a registered Python function) or a
-        restraint.
+        contribution and residual equations, the contribution weights
+        and the restraints, from the derivatives that ProfileGenerators
+        give in ``compute_derivatives``. A variable whose derivative
+        can't be built that way is differentiated by a forward
+        difference of ``residual``, stepped away from any bound it is
+        at. This is the case for a variable that reaches a generator
+        without its derivative, a Calculator, or an operation with no
+        derivative rule (such as ``convolve`` or a registered Python
+        function).
 
         Parameters
         ----------
@@ -651,33 +648,52 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
                 contribution._reseq, seed_tangents
             )
             unresolved_columns.update(unresolved)
-            residual_shape = np.shape(contribution._reseq())
-            residual_blocks.append((weight, residual_shape, tangent))
-        for restraint in self._restraintlist:
-            if restraint.scaled:
-                unresolved_columns.update(range(column_count))
-                continue
-            tangent, unresolved = _differentiate_with_generators(
-                restraint.eq, seed_tangents
-            )
-            unresolved_columns.update(tangent)
-            unresolved_columns.update(unresolved)
-        row_count = len(self._restraintlist)
-        for _, residual_shape, _ in residual_blocks:
-            row_count += np.prod(residual_shape, dtype=int)
-        jacobian = np.zeros((row_count, column_count))
+            residual = weight * np.ravel(contribution._reseq())
+            residual_blocks.append((weight, residual, tangent))
+        chiv = np.concatenate([residual for _, residual, _ in residual_blocks])
+        jacobian = np.zeros(
+            (len(chiv) + len(self._restraintlist), column_count)
+        )
         first_row = 0
-        for weight, residual_shape, tangent in residual_blocks:
-            last_row = first_row + np.prod(residual_shape, dtype=int)
+        for weight, residual, tangent in residual_blocks:
+            last_row = first_row + len(residual)
             for column, column_tangent in tangent.items():
                 jacobian[first_row:last_row, column] = weight * np.ravel(
-                    np.broadcast_to(column_tangent, residual_shape)
+                    np.broadcast_to(column_tangent, residual.shape)
                 )
             first_row = last_row
+        weighted_point_count = len(chiv) - self._get_unweighted_point_count()
+        chi2_per_point = np.dot(chiv, chiv) / weighted_point_count
+        chi2_per_point_tangent = {}
+        for column in range(column_count):
+            chi2_per_point_tangent[column] = (
+                2 * np.dot(chiv, jacobian[: len(chiv), column])
+            ) / weighted_point_count
+        for index, restraint in enumerate(self._restraintlist):
+            restrained_tangent, unresolved = _differentiate_with_generators(
+                restraint.eq, seed_tangents
+            )
+            unresolved_columns.update(unresolved)
+            restraint_tangent = _get_restraint_tangent(
+                restraint,
+                restrained_tangent,
+                chi2_per_point,
+                chi2_per_point_tangent,
+            )
+            for column, column_tangent in restraint_tangent.items():
+                jacobian[len(chiv) + index, column] = column_tangent
         self._fill_finite_difference_columns(
             jacobian, sorted(unresolved_columns)
         )
         return jacobian
+
+    def _get_unweighted_point_count(self):
+        """Return the number of points with no weight (infinite dy),
+        which the chi^2 per point that scales restraints leaves out."""
+        unweighted_count = 0
+        for con in self._contributions.values():
+            unweighted_count += np.count_nonzero(np.isinf(con.profile.dy))
+        return unweighted_count
 
     def _get_parameter_tangents(self):
         """Return the tangent of each free variable, of the Parameter it
@@ -2018,6 +2034,41 @@ def _differentiate_with_generators(literal, seed_tangents):
         if column not in unresolved_columns:
             tangent[column] = column_tangent
     return tangent, unresolved_columns
+
+
+def _get_restraint_tangent(
+    restraint, restrained_tangent, chi2_per_point, chi2_per_point_tangent
+):
+    # Return the tangent of the restraint's row, sqrt(penalty(w)), from
+    # the tangent of its restrained value and, for a scaled restraint,
+    # the chi^2 per point w and its tangent. The row is
+    # excess / sig * sqrt(w if scaled), where excess is how far the
+    # value is outside its bounds; it is 0 inside them, and at a bound.
+    restrained_value = restraint.eq()
+    if restrained_value < restraint.lower_bound:
+        excess = restraint.lower_bound - restrained_value
+        excess_sign = -1.0
+    elif restrained_value > restraint.upper_bound:
+        excess = restrained_value - restraint.upper_bound
+        excess_sign = 1.0
+    else:
+        return {}
+    scale_factor = 1.0
+    if restraint.scaled:
+        scale_factor = np.sqrt(chi2_per_point)
+    restraint_tangent = {}
+    for column, column_tangent in restrained_tangent.items():
+        restraint_tangent[column] = (
+            excess_sign * column_tangent / restraint.sig * scale_factor
+        )
+    if not restraint.scaled or chi2_per_point == 0:
+        return restraint_tangent
+    excess_factor = excess / restraint.sig / (2 * np.sqrt(chi2_per_point))
+    for column, column_tangent in chi2_per_point_tangent.items():
+        restraint_tangent[column] = (
+            restraint_tangent.get(column, 0.0) + excess_factor * column_tangent
+        )
+    return restraint_tangent
 
 
 def _get_generator_tangent(

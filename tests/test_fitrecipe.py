@@ -1530,6 +1530,22 @@ def test_compute_jacobian(
             1,
             id="generator-with-some-derivatives",
         ),
+        # C4: The generator gives its derivatives, and the slope breaks a
+        # soft bound.
+        # Expected: The line isn't calculated again, since the restraint's
+        # row is differentiated too.
+        pytest.param(
+            "line_recipe_with_broken_restraint", 0, id="broken-restraint"
+        ),
+        # C5: The generator gives its derivatives, and the slope breaks a
+        # soft bound scaled by the chi^2 per point.
+        # Expected: The line isn't calculated again, since the scaled row
+        # is differentiated through the chi^2 too.
+        pytest.param(
+            "line_recipe_with_broken_scaled_restraint",
+            0,
+            id="broken-scaled-restraint",
+        ),
     ],
 )
 def test_compute_jacobian_generator_calls(
@@ -1610,3 +1626,132 @@ def test_compute_jacobian_with_least_squares(line_recipe):
     assert finite_difference_fit.x == pytest.approx(expected_values)
     assert analytic_fit.x == pytest.approx(expected_values)
     assert analytic_call_count < finite_difference_call_count
+
+
+@pytest.mark.parametrize(
+    "restrained, lower_bound, upper_bound, sig, scaled, "
+    "expected_restraint_row",
+    [
+        # Test the Jacobian row of a soft bound, one entry per free variable.
+        # A user restrains line_recipe, and the Jacobian is computed at scale
+        # 1, background 0.5, slope 1 and intercept 1.5. There the model is
+        # x + 2 = [2, 3, 4], its residual against y = 1, 2, 2 is [1, 1, 2],
+        # and the chi^2 per point is 6 / 3 = 2.
+        # C1: The slope of 1 is inside its bounds [0, 2].
+        # Expected: The row is 0.
+        pytest.param(
+            "slope",
+            0.0,
+            2.0,
+            1.0,
+            False,
+            {"scale": 0, "background": 0, "slope": 0, "intercept": 0},
+            id="inside-bounds",
+        ),
+        # C2: The slope of 1 is below its bounds [2, 3] by 1.
+        # Expected: The slope's entry is -1, since raising the slope
+        # shrinks the penalty.
+        pytest.param(
+            "slope",
+            2.0,
+            3.0,
+            1.0,
+            False,
+            {"scale": 0, "background": 0, "slope": -1, "intercept": 0},
+            id="below-lower-bound",
+        ),
+        # C3: The slope of 1 is above its bounds [0, 0.5] by 0.5.
+        # Expected: The slope's entry is 1.
+        pytest.param(
+            "slope",
+            0.0,
+            0.5,
+            1.0,
+            False,
+            {"scale": 0, "background": 0, "slope": 1, "intercept": 0},
+            id="above-upper-bound",
+        ),
+        # C4: The slope of 1 is above its bounds [0, 0.5], with an
+        # uncertainty of 0.5 on the bounds.
+        # Expected: The slope's entry is 1 / 0.5 = 2.
+        pytest.param(
+            "slope",
+            0.0,
+            0.5,
+            0.5,
+            False,
+            {"scale": 0, "background": 0, "slope": 2, "intercept": 0},
+            id="bound-uncertainty",
+        ),
+        # C5: A user restrains the expression slope + intercept, 2.5, to
+        # [0, 2].
+        # Expected: The slope's and intercept's entries are 1.
+        pytest.param(
+            "slope + intercept",
+            0.0,
+            2.0,
+            1.0,
+            False,
+            {"scale": 0, "background": 0, "slope": 1, "intercept": 1},
+            id="restrained-expression",
+        ),
+        # C6: The slope of 1 is inside its bounds [0, 2], and the restraint
+        # is scaled by the chi^2 per point.
+        # Expected: The row is 0.
+        pytest.param(
+            "slope",
+            0.0,
+            2.0,
+            1.0,
+            True,
+            {"scale": 0, "background": 0, "slope": 0, "intercept": 0},
+            id="scaled-inside-bounds",
+        ),
+        # C7: The slope of 1 is above its bounds [0, 0.5] by m = 0.5, and the
+        # restraint is scaled by the chi^2 per point w = 2, so the row is
+        # m * sqrt(w).
+        # Expected: Each entry is dm * sqrt(w) + m * dw / (2 * sqrt(w)),
+        # where dw = 2 * (residual . residual's column) / 3. The residual's
+        # columns are [1.5, 2.5, 3.5] for the scale, 1 for the background,
+        # [0, 1, 2] for the slope and 1 for the intercept, so
+        # residual . column is 11, 4, 5 and 4, and m * dw / (2 * sqrt(w)) is
+        # (residual . column) / (6 * sqrt(2)).
+        pytest.param(
+            "slope",
+            0.0,
+            0.5,
+            1.0,
+            True,
+            {
+                "scale": 11 / (6 * np.sqrt(2)),
+                "background": 4 / (6 * np.sqrt(2)),
+                "slope": np.sqrt(2) + 5 / (6 * np.sqrt(2)),
+                "intercept": 4 / (6 * np.sqrt(2)),
+            },
+            id="scaled-above-upper-bound",
+        ),
+    ],
+)
+def test_compute_jacobian_restraint_row(
+    line_recipe,
+    restrained,
+    lower_bound,
+    upper_bound,
+    sig,
+    scaled,
+    expected_restraint_row,
+):
+    # Restrain the recipe and compute the Jacobian where the model is x + 2
+    line_recipe.add_soft_bounds(
+        restrained,
+        lower_bound=lower_bound,
+        upper_bound=upper_bound,
+        sig=sig,
+        scaled=scaled,
+    )
+    jacobian = line_recipe.compute_jacobian([1.0, 0.5, 1.0, 1.5])
+    # The restraint's row is the last row
+    actual_restraint_row = dict(zip(line_recipe.get_names(), jacobian[-1]))
+    assert actual_restraint_row == pytest.approx(
+        expected_restraint_row, abs=1e-6
+    )

@@ -920,6 +920,16 @@ def line_recipe_with_broken_restraint(line_recipe):
     return line_recipe
 
 
+@pytest.fixture
+def line_recipe_with_broken_scaled_restraint(line_recipe):
+    """Return ``line_recipe`` with the slope restrained to [0, 2],
+    scaled by the chi^2 per point, so the slope of 3 breaks it by 1."""
+    line_recipe.add_soft_bounds(
+        "slope", lower_bound=0.0, upper_bound=2.0, scaled=True
+    )
+    return line_recipe
+
+
 def _build_line_contribution(name, equation):
     """Return a contribution fitting the equation to 3 points at x = 0,
     1, 2 with y = 1, 2, 2 and uncertainties of 1."""

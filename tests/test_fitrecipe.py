@@ -1340,111 +1340,194 @@ def test_residual_with_restraint_and_points_with_no_weight(
 
 
 @pytest.mark.parametrize(
-    "recipe_fixture_name",
+    "recipe_fixture_name, expected_jacobian_columns",
     [
-        # Test that the Jacobian of the residual matches a central difference
-        # of the residual, column by column for each free variable
-        # C1: A user fits a Gaussian peak with a scale and background, and
-        # the peak's generator gives its derivatives.
-        # Expected: The Jacobian matches.
-        pytest.param("gaussian_peak_recipe", id="generator-derivatives"),
-        # C2: A user fits two samples' decays sharing one rate constant
-        # through a constraint, with the second sample weighted by half and
-        # one background fixed, and no generator.
-        # Expected: The Jacobian matches, with no column for the fixed
-        # background.
-        pytest.param("two_sample_decay_recipe", id="equations-only"),
-        # C3: The peak width is constrained to 2 * w + 0.1, with w free.
-        # Expected: The Jacobian matches.
+        # Test the Jacobian of the residual, one column per free variable.
+        # Unless a case says otherwise, a user fits scale * line + background
+        # to 3 points at x = 0, 1, 2 with uncertainties of 1, where the line
+        # generator gives slope * x + intercept. With scale = 2, background
+        # = 0.5, slope = 3 and intercept = 1, the line is [1, 4, 7].
+        # C1: The generator gives its derivatives, and all four are free.
+        # Expected: scale's column is the line, background's is 1, slope's is
+        # scale * x and intercept's is scale.
         pytest.param(
-            "gaussian_peak_recipe_with_constrained_width",
+            "line_recipe",
+            {
+                "scale": [1, 4, 7],
+                "background": [1, 1, 1],
+                "slope": [0, 2, 4],
+                "intercept": [2, 2, 2],
+            },
+            id="generator-derivatives",
+        ),
+        # C2: A user fits a * x + d and, weighted by 0.5, a * x + c, with no
+        # generator. The second slope is constrained to a = 2, c = 0.5 is
+        # free and d is fixed.
+        # Expected: a's column is x for the first contribution and 0.5 * x
+        # for the second, c's is 0.5 for the second only, and d has none.
+        pytest.param(
+            "two_lines_recipe",
+            {
+                "a": [0, 1, 2, 0, 0.5, 1],
+                "c": [0, 0, 0, 0.5, 0.5, 0.5],
+            },
+            id="two-contributions",
+        ),
+        # C3: The slope is constrained to 2 * w + 1, with w = 1 free.
+        # Expected: w's column is scale * x * 2.
+        pytest.param(
+            "line_recipe_with_constrained_slope",
+            {
+                "scale": [1, 4, 7],
+                "background": [1, 1, 1],
+                "w": [0, 4, 8],
+            },
             id="constrained-generator-parameter",
         ),
-        # C4: The peak centre is constrained through another constrained
-        # parameter, to (0.5 * c + 0.01) + c, with c free.
-        # Expected: The Jacobian matches.
+        # C4: The intercept is constrained to offset + c, where offset is
+        # itself constrained to 0.5 * c + 0.25, with c = 0.5 free.
+        # Expected: c's column is scale * 1.5.
         pytest.param(
-            "gaussian_peak_recipe_with_chained_constraints",
+            "line_recipe_with_chained_constraints",
+            {
+                "scale": [1, 4, 7],
+                "background": [1, 1, 1],
+                "c": [3, 3, 3],
+            },
             id="chained-constraints",
         ),
-        # C5: A user fits two related contributions, constraining the second
-        # one's parameters to the first one's variables, with soft bounds
-        # that hold. B, m and d stay variables, but the constraints set
-        # their parameters.
-        # Expected: The Jacobian matches, with zero columns for B, m and d.
-        pytest.param("build_recipe_two_contributions", id="two-contributions"),
-        # C6: The peak recipe uses the relative residual equation "resv".
-        # Expected: The Jacobian matches.
+        # C5: The slope is added as a free variable, then constrained to
+        # 2 * w + 1, with w = 1 free.
+        # Expected: The constraint sets the slope, so slope's column is 0
+        # and w's is scale * x * 2.
         pytest.param(
-            "gaussian_peak_recipe_with_relative_residual",
+            "line_recipe_with_constrained_variable",
+            {
+                "scale": [1, 4, 7],
+                "background": [1, 1, 1],
+                "slope": [0, 0, 0],
+                "w": [0, 4, 8],
+            },
+            id="constrained-variable",
+        ),
+        # C6: The residual equation is "resv", (eq - y) / sum(y**2)**0.5,
+        # and sum(y**2)**0.5 is 3 for y = 1, 2, 2.
+        # Expected: Every column of C1 is divided by 3.
+        pytest.param(
+            "line_recipe_with_relative_residual",
+            {
+                "scale": [1 / 3, 4 / 3, 7 / 3],
+                "background": [1 / 3, 1 / 3, 1 / 3],
+                "slope": [0, 2 / 3, 4 / 3],
+                "intercept": [2 / 3, 2 / 3, 2 / 3],
+            },
             id="relative-residual",
         ),
-        # C7: The peak's generator gives no derivatives.
-        # Expected: The Jacobian matches, from finite differences for the
-        # centre and width.
+        # C7: The generator gives no derivatives.
+        # Expected: The columns of C1, from finite differences for the slope
+        # and intercept.
         pytest.param(
-            "gaussian_peak_recipe_without_derivatives",
+            "line_recipe_without_derivatives",
+            {
+                "scale": [1, 4, 7],
+                "background": [1, 1, 1],
+                "slope": [0, 2, 4],
+                "intercept": [2, 2, 2],
+            },
             id="generator-without-derivatives",
         ),
-        # C8: The peak's generator gives only its amplitude's derivative.
-        # Expected: The Jacobian matches, from finite differences for the
-        # centre and width only.
+        # C8: The generator gives only the slope's derivative.
+        # Expected: The columns of C1, from finite differences for the
+        # intercept only.
         pytest.param(
-            "gaussian_peak_recipe_with_amplitude_derivative",
+            "line_recipe_with_slope_derivative",
+            {
+                "scale": [1, 4, 7],
+                "background": [1, 1, 1],
+                "slope": [0, 2, 4],
+                "intercept": [2, 2, 2],
+            },
             id="generator-with-some-derivatives",
         ),
-        # C9: A user multiplies the peak by their registered Python function
-        # of a free variable k.
-        # Expected: The Jacobian matches, from finite differences for k.
+        # C9: A user adds their registered Python function tilt = k * x,
+        # with k = 0.5 free.
+        # Expected: The columns of C1, and k's column is x, from finite
+        # differences.
         pytest.param(
-            "gaussian_peak_recipe_with_python_function", id="python-function"
+            "line_recipe_with_python_function",
+            {
+                "scale": [1, 4, 7],
+                "background": [1, 1, 1],
+                "slope": [0, 2, 4],
+                "intercept": [2, 2, 2],
+                "k": [0, 1, 2],
+            },
+            id="python-function",
         ),
-        # C10: A user fits a decay whose last three points have no weight.
-        # Expected: The Jacobian matches, with zero rows for those points.
-        pytest.param("short_decay_recipe", id="points-with-no-weight"),
-        # C11: The peak width breaks a soft bound scaled by the chi^2.
-        # Expected: The Jacobian matches, from finite differences for every
-        # variable, since the scaled restraint depends on all of them.
+        # C10: The last point has an uncertainty of 0, so no weight.
+        # Expected: The columns of C1, with 0 for the last point.
         pytest.param(
-            "gaussian_peak_recipe_with_broken_restraint",
-            id="broken-scaled-restraint",
+            "line_recipe_with_point_without_weight",
+            {
+                "scale": [1, 4, 0],
+                "background": [1, 1, 0],
+                "slope": [0, 2, 0],
+                "intercept": [2, 2, 0],
+            },
+            id="point-without-weight",
+        ),
+        # C11: A user restrains the slope to [0, 2], so the slope of 3 breaks
+        # it by 1, adding a fourth row to the residual.
+        # Expected: The columns of C1, with a fourth row that is 1 for the
+        # slope and 0 for the others.
+        pytest.param(
+            "line_recipe_with_broken_restraint",
+            {
+                "scale": [1, 4, 7, 0],
+                "background": [1, 1, 1, 0],
+                "slope": [0, 2, 4, 1],
+                "intercept": [2, 2, 2, 0],
+            },
+            id="broken-restraint",
         ),
     ],
 )
 def test_compute_jacobian(
-    recipe_fixture_name, request, compute_finite_difference_jacobian
+    recipe_fixture_name, expected_jacobian_columns, request
 ):
     recipe = request.getfixturevalue(recipe_fixture_name)
     actual_jacobian = recipe.compute_jacobian()
-    expected_jacobian = compute_finite_difference_jacobian(recipe)
-    assert actual_jacobian == pytest.approx(
-        expected_jacobian, rel=1e-5, abs=1e-4
+    actual_names = recipe.get_names()
+    expected_names = list(expected_jacobian_columns)
+    expected_jacobian = np.column_stack(
+        list(expected_jacobian_columns.values())
     )
+    assert actual_names == expected_names
+    assert actual_jacobian == pytest.approx(expected_jacobian, abs=1e-6)
 
 
 @pytest.mark.parametrize(
     "recipe_fixture_name, expected_call_count",
     [
-        # Test how many times the Jacobian calculates the peak again, right
+        # Test how many times the Jacobian calculates the line again, right
         # after the residual at the same values, as least_squares does
         # C1: The generator gives its derivatives.
-        # Expected: The peak isn't calculated again.
-        pytest.param("gaussian_peak_recipe", 0, id="generator-derivatives"),
+        # Expected: The line isn't calculated again.
+        pytest.param("line_recipe", 0, id="generator-derivatives"),
         # C2: The generator gives no derivatives.
-        # Expected: The peak is calculated once each for the centre and
-        # width, the variables that reach it, and not for the scale or
+        # Expected: The line is calculated once each for the slope and
+        # intercept, the variables that reach it, and not for the scale or
         # background.
         pytest.param(
-            "gaussian_peak_recipe_without_derivatives",
+            "line_recipe_without_derivatives",
             2,
             id="generator-without-derivatives",
         ),
-        # C3: The generator gives only its amplitude's derivative.
-        # Expected: The peak is calculated once each for the centre and
-        # width only.
+        # C3: The generator gives only the slope's derivative.
+        # Expected: The line is calculated once, for the intercept.
         pytest.param(
-            "gaussian_peak_recipe_with_amplitude_derivative",
-            2,
+            "line_recipe_with_slope_derivative",
+            1,
             id="generator-with-some-derivatives",
         ),
     ],
@@ -1456,7 +1539,7 @@ def test_compute_jacobian_generator_calls(
     recipe = request.getfixturevalue(recipe_fixture_name)
     values = recipe.get_values()
     recipe.residual(values)
-    generator = recipe.peak.gaussian
+    generator = recipe.data.line
     generator.call_count = 0
     # Compute the Jacobian at the same values
     recipe.compute_jacobian(values)
@@ -1464,61 +1547,57 @@ def test_compute_jacobian_generator_calls(
     assert actual_call_count == expected_call_count
 
 
-def test_compute_jacobian_at_new_values(
-    gaussian_peak_recipe, compute_finite_difference_jacobian
-):
+def test_compute_jacobian_at_new_values(line_recipe):
     # Test the Jacobian at values other than the recipe's current ones
-    # C1: A user asks for the Jacobian at scale 1.9, background 0.28,
-    # center 0.05 and width 0.45.
-    # Expected: The recipe takes those values, and the Jacobian matches a
-    # central difference there.
-    new_values = [1.9, 0.28, 0.05, 0.45]
-    actual_jacobian = gaussian_peak_recipe.compute_jacobian(new_values)
-    actual_values = gaussian_peak_recipe.get_values()
-    expected_jacobian = compute_finite_difference_jacobian(
-        gaussian_peak_recipe
+    # C1: A user asks for the Jacobian at scale 1, background 0, slope 2
+    # and intercept 0.5, where the line is [0.5, 2.5, 4.5].
+    # Expected: The recipe takes those values. scale's column is the line,
+    # background's is 1, slope's is scale * x and intercept's is scale.
+    new_values = [1.0, 0.0, 2.0, 0.5]
+    actual_jacobian = line_recipe.compute_jacobian(new_values)
+    actual_values = line_recipe.get_values()
+    expected_jacobian = np.column_stack(
+        [[0.5, 2.5, 4.5], [1, 1, 1], [0, 1, 2], [1, 1, 1]]
     )
     assert actual_values == pytest.approx(new_values)
-    assert actual_jacobian == pytest.approx(
-        expected_jacobian, rel=1e-5, abs=1e-4
-    )
+    assert actual_jacobian == pytest.approx(expected_jacobian)
 
 
-def test_compute_jacobian_at_upper_bound(
-    gaussian_peak_recipe_without_derivatives,
-    compute_finite_difference_jacobian,
-):
+def test_compute_jacobian_at_upper_bound(line_recipe_without_derivatives):
     # Test the finite-difference fallback for a variable at its upper bound
-    # C1: The generator gives no derivatives, and a user bounds the width to
-    # [0.1, 0.5] while it is 0.5.
-    # Expected: The generator is never asked for a width above 0.5, and the
-    # Jacobian still matches a central difference.
-    # Bound the width and calculate the residual
-    recipe = gaussian_peak_recipe_without_derivatives
-    recipe.width.bound_range(0.1, 0.5)
+    # C1: The generator gives no derivatives, and a user bounds the slope to
+    # [0, 3] while it is 3.
+    # Expected: The generator is never asked for a slope above 3, and the
+    # Jacobian is still that of line_recipe.
+    # Bound the slope and calculate the residual
+    recipe = line_recipe_without_derivatives
+    recipe.slope.bound_range(0.0, 3.0)
     recipe.residual()
-    generator = recipe.peak.gaussian
-    generator.calculated_sigmas = []
+    generator = recipe.data.line
+    generator.calculated_slopes = []
     # Compute the Jacobian
     actual_jacobian = recipe.compute_jacobian()
-    actual_largest_width = max(generator.calculated_sigmas)
-    expected_jacobian = compute_finite_difference_jacobian(recipe)
-    assert actual_largest_width <= 0.5
-    assert actual_jacobian == pytest.approx(
-        expected_jacobian, rel=1e-5, abs=1e-4
+    actual_largest_slope = max(generator.calculated_slopes)
+    expected_jacobian = np.column_stack(
+        [[1, 4, 7], [1, 1, 1], [0, 2, 4], [2, 2, 2]]
     )
+    assert actual_largest_slope <= 3.0
+    assert actual_jacobian == pytest.approx(expected_jacobian, abs=1e-6)
 
 
-def test_compute_jacobian_with_least_squares(gaussian_peak_recipe):
+def test_compute_jacobian_with_least_squares(line_recipe):
     # Test a refinement with least_squares given compute_jacobian
-    # C1: A user refines the Gaussian peak twice from the same start, first
-    # without and then with jac=recipe.compute_jacobian.
-    # Expected: Both refinements reach the same values, and the one with
-    # compute_jacobian calculates the peak fewer times.
-    # Refine with finite differences
-    recipe = gaussian_peak_recipe
+    # C1: A user fixes the scale at 2 and the background at 0.5, then
+    # refines the slope and intercept twice from 3 and 1, first without and
+    # then with jac=recipe.compute_jacobian.
+    # Expected: Both refinements reach the best line through y = 1, 2, 2,
+    # 2 * (0.25 * x + 1/3) + 0.5, and the one with compute_jacobian
+    # calculates the line fewer times.
+    # Fix the scale and background, and refine with finite differences
+    recipe = line_recipe
+    recipe.fix("scale", "background")
     starting_values = recipe.get_values()
-    generator = recipe.peak.gaussian
+    generator = recipe.data.line
     finite_difference_fit = least_squares(recipe.residual, starting_values)
     finite_difference_call_count = generator.call_count
     # Refine again from the start with compute_jacobian
@@ -1527,5 +1606,7 @@ def test_compute_jacobian_with_least_squares(gaussian_peak_recipe):
         recipe.residual, starting_values, jac=recipe.compute_jacobian
     )
     analytic_call_count = generator.call_count
-    assert analytic_fit.x == pytest.approx(finite_difference_fit.x, rel=1e-6)
+    expected_values = [0.25, 1 / 3]
+    assert finite_difference_fit.x == pytest.approx(expected_values)
+    assert analytic_fit.x == pytest.approx(expected_values)
     assert analytic_call_count < finite_difference_call_count

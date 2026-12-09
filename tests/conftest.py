@@ -709,3 +709,260 @@ def linear_recipe():
     recipe.A.set_value(2.0)
     recipe.B.set_value(1.0)
     return recipe
+
+
+class LineGenerator(ProfileGenerator):
+    """Calculate a straight line, slope * x + intercept.
+
+    The slope starts at 3 and the intercept at 1. It counts its
+    calculations in ``call_count`` and records the slope of each in
+    ``calculated_slopes``. It gives no derivatives, so
+    FitRecipe.compute_jacobian falls back to finite differences for its
+    Parameters.
+    """
+
+    def __init__(self, name="line"):
+        ProfileGenerator.__init__(self, name)
+        self._new_parameter("slope", 3.0)
+        self._new_parameter("intercept", 1.0)
+        self.call_count = 0
+        self.calculated_slopes = []
+
+    def __call__(self, x):
+        self.call_count += 1
+        self.calculated_slopes.append(self.slope.value)
+        line = self.slope.value * x + self.intercept.value
+        return line
+
+
+class LineGeneratorWithDerivatives(LineGenerator):
+    """Calculate a straight line and give its derivatives, x for the
+    slope and 1 for the intercept."""
+
+    def compute_derivatives(self, x, parameters):
+        all_derivatives = {self.slope: x, self.intercept: 1.0 + 0 * x}
+        derivatives = {}
+        for parameter in parameters:
+            derivatives[parameter] = all_derivatives[parameter]
+        return derivatives
+
+
+class LineGeneratorWithSlopeDerivative(LineGenerator):
+    """Calculate a straight line and give the slope's derivative
+    only."""
+
+    def compute_derivatives(self, x, parameters):
+        derivatives = {}
+        if self.slope in parameters:
+            derivatives[self.slope] = x
+        return derivatives
+
+
+def _build_line_recipe(generator, dy=(1.0, 1.0, 1.0)):
+    """Return a recipe fitting ``scale * line + background`` with the
+    line generator.
+
+    The contribution ``data`` has 3 points at x = 0, 1, 2 with y = 1, 2,
+    2 and the uncertainties ``dy``. The variables ``scale = 2`` and
+    ``background = 0.5`` are added, so with the generator's slope 3 and
+    intercept 1 the line is [1, 4, 7]. The default PrintFitHook is
+    silenced.
+    """
+    profile = Profile()
+    profile.set_observed_profile(
+        array([0.0, 1.0, 2.0]), array([1.0, 2.0, 2.0]), array(dy)
+    )
+    contribution = FitContribution("data")
+    contribution.set_profile(profile)
+    contribution.add_profile_generator(generator)
+    contribution.set_equation("scale * line + background")
+    recipe = FitRecipe()
+    recipe.fithooks[0].verbose = 0
+    recipe.add_contribution(contribution)
+    recipe.add_variable(contribution.scale, 2.0)
+    recipe.add_variable(contribution.background, 0.5)
+    return recipe
+
+
+@pytest.fixture
+def line_recipe():
+    """Return the line recipe with a generator that gives its
+    derivatives, and the slope and intercept free, after the scale and
+    background."""
+    generator = LineGeneratorWithDerivatives()
+    recipe = _build_line_recipe(generator)
+    recipe.add_variable(generator.slope)
+    recipe.add_variable(generator.intercept)
+    return recipe
+
+
+@pytest.fixture
+def line_recipe_without_derivatives():
+    """Return the line recipe of ``line_recipe``, with a generator that
+    gives no derivatives."""
+    generator = LineGenerator()
+    recipe = _build_line_recipe(generator)
+    recipe.add_variable(generator.slope)
+    recipe.add_variable(generator.intercept)
+    return recipe
+
+
+@pytest.fixture
+def line_recipe_with_slope_derivative():
+    """Return the line recipe of ``line_recipe``, with a generator that
+    gives only the slope's derivative."""
+    generator = LineGeneratorWithSlopeDerivative()
+    recipe = _build_line_recipe(generator)
+    recipe.add_variable(generator.slope)
+    recipe.add_variable(generator.intercept)
+    return recipe
+
+
+@pytest.fixture
+def line_recipe_with_constrained_slope():
+    """Return the line recipe with the slope constrained to ``2 * w +
+    1``.
+
+    The free variables are ``scale``, ``background`` and the new
+    variable ``w = 1``, so the slope is 3. The intercept stays 1.
+    """
+    generator = LineGeneratorWithDerivatives()
+    recipe = _build_line_recipe(generator)
+    recipe.create_new_variable("w", 1.0)
+    recipe.add_constraint(generator.slope, "2 * w + 1")
+    return recipe
+
+
+@pytest.fixture
+def line_recipe_with_chained_constraints():
+    """Return the line recipe with the intercept constrained through
+    another constrained parameter.
+
+    The intercept is ``offset + c``, and ``offset`` is itself
+    constrained to ``0.5 * c + 0.25``, so the intercept is ``1.5 * c +
+    0.25``. The free variables are ``scale``, ``background`` and the new
+    variable ``c = 0.5``, so the intercept is 1. The slope stays 3.
+    """
+    generator = LineGeneratorWithDerivatives()
+    recipe = _build_line_recipe(generator)
+    recipe.create_new_variable("c", 0.5)
+    recipe.create_new_variable("offset", 0.0)
+    recipe.add_constraint("offset", "0.5 * c + 0.25")
+    recipe.add_constraint(generator.intercept, "offset + c")
+    return recipe
+
+
+@pytest.fixture
+def line_recipe_with_constrained_variable():
+    """Return the line recipe whose free slope is also constrained.
+
+    The slope is added as a variable, then its Parameter is constrained
+    to ``2 * w + 1`` with the new variable ``w = 1``. The free variables
+    are ``scale``, ``background``, ``slope`` and ``w``. The intercept
+    stays 1.
+    """
+    generator = LineGeneratorWithDerivatives()
+    recipe = _build_line_recipe(generator)
+    recipe.add_variable(generator.slope)
+    recipe.create_new_variable("w", 1.0)
+    recipe.add_constraint(generator.slope, "2 * w + 1")
+    return recipe
+
+
+@pytest.fixture
+def line_recipe_with_relative_residual(line_recipe):
+    """Return ``line_recipe`` with the relative residual equation
+    "resv", (eq - y) / sum(y**2)**0.5, where sum(y**2)**0.5 is 3."""
+    line_recipe.data.set_residual_equation("resv")
+    return line_recipe
+
+
+def _tilt(x, k):
+    tilt = k * x
+    return tilt
+
+
+@pytest.fixture
+def line_recipe_with_python_function():
+    """Return the line recipe with a registered Python function added,
+    ``tilt = k * x``.
+
+    The equation is ``scale * line + background + tilt``, and the free
+    variables are those of ``line_recipe`` and ``k = 0.5``.
+    """
+    generator = LineGeneratorWithDerivatives()
+    recipe = _build_line_recipe(generator)
+    contribution = recipe.data
+    contribution.register_function(_tilt, name="tilt", argnames=["x", "k"])
+    contribution.set_equation("scale * line + background + tilt")
+    recipe.add_variable(generator.slope)
+    recipe.add_variable(generator.intercept)
+    recipe.add_variable(contribution.k, 0.5)
+    return recipe
+
+
+@pytest.fixture
+def line_recipe_with_point_without_weight():
+    """Return the line recipe of ``line_recipe``, whose last point has
+    an uncertainty of 0 and so no weight."""
+    generator = LineGeneratorWithDerivatives()
+    recipe = _build_line_recipe(generator, dy=(1.0, 1.0, 0.0))
+    recipe.add_variable(generator.slope)
+    recipe.add_variable(generator.intercept)
+    return recipe
+
+
+@pytest.fixture
+def line_recipe_with_broken_restraint(line_recipe):
+    """Return ``line_recipe`` with the slope restrained to [0, 2], so
+    the slope of 3 breaks it by 1."""
+    line_recipe.add_soft_bounds("slope", lower_bound=0.0, upper_bound=2.0)
+    return line_recipe
+
+
+@pytest.fixture
+def line_recipe_with_broken_scaled_restraint(line_recipe):
+    """Return ``line_recipe`` with the slope restrained to [0, 2],
+    scaled by the chi^2 per point, so the slope of 3 breaks it by 1."""
+    line_recipe.add_soft_bounds(
+        "slope", lower_bound=0.0, upper_bound=2.0, scaled=True
+    )
+    return line_recipe
+
+
+def _build_line_contribution(name, equation):
+    """Return a contribution fitting the equation to 3 points at x = 0,
+    1, 2 with y = 1, 2, 2 and uncertainties of 1."""
+    profile = Profile()
+    profile.set_observed_profile(
+        array([0.0, 1.0, 2.0]), array([1.0, 2.0, 2.0]), array([1.0, 1.0, 1.0])
+    )
+    contribution = FitContribution(name)
+    contribution.set_profile(profile)
+    contribution.set_equation(equation)
+    return contribution
+
+
+@pytest.fixture
+def two_lines_recipe():
+    """Return a recipe fitting two contributions that share a slope, with
+    no generator.
+
+    Both have 3 points at x = 0, 1, 2 with y = 1, 2, 2 and uncertainties
+    of 1. ``first`` fits ``a * x + d`` and ``second``, weighted by 0.5,
+    fits ``a * x + c``. The variable ``a = 2`` is first's slope, and
+    second's slope is constrained to it. The free variables are ``a`` and
+    ``c = 0.5``; ``d = 0`` is a fixed variable. The default PrintFitHook
+    is silenced.
+    """
+    first = _build_line_contribution("first", "a * x + d")
+    second = _build_line_contribution("second", "a * x + c")
+    recipe = FitRecipe()
+    recipe.fithooks[0].verbose = 0
+    recipe.add_contribution(first)
+    recipe.add_contribution(second, weight=0.5)
+    recipe.add_variable(first.a, 2.0)
+    recipe.add_constraint(second.a, "a")
+    recipe.add_variable(second.c, 0.5)
+    recipe.add_variable(first.d, 0.0, fixed=True)
+    return recipe

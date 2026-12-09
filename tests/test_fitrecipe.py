@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 from bg_mpl_stylesheets.styles import all_styles
 from numpy import linspace, ones, pi, sin
-from scipy.optimize import leastsq
+from scipy.optimize import least_squares, leastsq
 
 from diffpy.srfit import (
     FitContribution,
@@ -1337,3 +1337,421 @@ def test_residual_with_restraint_and_points_with_no_weight(
     expected_residual = recipe_without_points.residual().tolist()
     expected_residual[18:18] = [0.0, 0.0, 0.0]
     assert actual_residual == pytest.approx(expected_residual)
+
+
+@pytest.mark.parametrize(
+    "recipe_fixture_name, expected_jacobian_columns",
+    [
+        # Test the Jacobian of the residual, one column per free variable.
+        # Unless a case says otherwise, a user fits scale * line + background
+        # to 3 points at x = 0, 1, 2 with uncertainties of 1, where the line
+        # generator gives slope * x + intercept. With scale = 2, background
+        # = 0.5, slope = 3 and intercept = 1, the line is [1, 4, 7].
+        # C1: The generator gives its derivatives, and all four are free.
+        # Expected: scale's column is the line, background's is 1, slope's is
+        # scale * x and intercept's is scale.
+        pytest.param(
+            "line_recipe",
+            {
+                "scale": [1, 4, 7],
+                "background": [1, 1, 1],
+                "slope": [0, 2, 4],
+                "intercept": [2, 2, 2],
+            },
+            id="generator-derivatives",
+        ),
+        # C2: A user fits a * x + d and, weighted by 0.5, a * x + c, with no
+        # generator. The second slope is constrained to a = 2, c = 0.5 is
+        # free and d is fixed.
+        # Expected: a's column is x for the first contribution and 0.5 * x
+        # for the second, c's is 0.5 for the second only, and d has none.
+        pytest.param(
+            "two_lines_recipe",
+            {
+                "a": [0, 1, 2, 0, 0.5, 1],
+                "c": [0, 0, 0, 0.5, 0.5, 0.5],
+            },
+            id="two-contributions",
+        ),
+        # C3: The slope is constrained to 2 * w + 1, with w = 1 free.
+        # Expected: w's column is scale * x * 2.
+        pytest.param(
+            "line_recipe_with_constrained_slope",
+            {
+                "scale": [1, 4, 7],
+                "background": [1, 1, 1],
+                "w": [0, 4, 8],
+            },
+            id="constrained-generator-parameter",
+        ),
+        # C4: The intercept is constrained to offset + c, where offset is
+        # itself constrained to 0.5 * c + 0.25, with c = 0.5 free.
+        # Expected: c's column is scale * 1.5.
+        pytest.param(
+            "line_recipe_with_chained_constraints",
+            {
+                "scale": [1, 4, 7],
+                "background": [1, 1, 1],
+                "c": [3, 3, 3],
+            },
+            id="chained-constraints",
+        ),
+        # C5: The slope is added as a free variable, then constrained to
+        # 2 * w + 1, with w = 1 free.
+        # Expected: The constraint sets the slope, so slope's column is 0
+        # and w's is scale * x * 2.
+        pytest.param(
+            "line_recipe_with_constrained_variable",
+            {
+                "scale": [1, 4, 7],
+                "background": [1, 1, 1],
+                "slope": [0, 0, 0],
+                "w": [0, 4, 8],
+            },
+            id="constrained-variable",
+        ),
+        # C6: The residual equation is "resv", (eq - y) / sum(y**2)**0.5,
+        # and sum(y**2)**0.5 is 3 for y = 1, 2, 2.
+        # Expected: Every column of C1 is divided by 3.
+        pytest.param(
+            "line_recipe_with_relative_residual",
+            {
+                "scale": [1 / 3, 4 / 3, 7 / 3],
+                "background": [1 / 3, 1 / 3, 1 / 3],
+                "slope": [0, 2 / 3, 4 / 3],
+                "intercept": [2 / 3, 2 / 3, 2 / 3],
+            },
+            id="relative-residual",
+        ),
+        # C7: The generator gives no derivatives.
+        # Expected: The columns of C1, from finite differences for the slope
+        # and intercept.
+        pytest.param(
+            "line_recipe_without_derivatives",
+            {
+                "scale": [1, 4, 7],
+                "background": [1, 1, 1],
+                "slope": [0, 2, 4],
+                "intercept": [2, 2, 2],
+            },
+            id="generator-without-derivatives",
+        ),
+        # C8: The generator gives only the slope's derivative.
+        # Expected: The columns of C1, from finite differences for the
+        # intercept only.
+        pytest.param(
+            "line_recipe_with_slope_derivative",
+            {
+                "scale": [1, 4, 7],
+                "background": [1, 1, 1],
+                "slope": [0, 2, 4],
+                "intercept": [2, 2, 2],
+            },
+            id="generator-with-some-derivatives",
+        ),
+        # C9: A user adds their registered Python function tilt = k * x,
+        # with k = 0.5 free.
+        # Expected: The columns of C1, and k's column is x, from finite
+        # differences.
+        pytest.param(
+            "line_recipe_with_python_function",
+            {
+                "scale": [1, 4, 7],
+                "background": [1, 1, 1],
+                "slope": [0, 2, 4],
+                "intercept": [2, 2, 2],
+                "k": [0, 1, 2],
+            },
+            id="python-function",
+        ),
+        # C10: The last point has an uncertainty of 0, so no weight.
+        # Expected: The columns of C1, with 0 for the last point.
+        pytest.param(
+            "line_recipe_with_point_without_weight",
+            {
+                "scale": [1, 4, 0],
+                "background": [1, 1, 0],
+                "slope": [0, 2, 0],
+                "intercept": [2, 2, 0],
+            },
+            id="point-without-weight",
+        ),
+        # C11: A user restrains the slope to [0, 2], so the slope of 3 breaks
+        # it by 1, adding a fourth row to the residual.
+        # Expected: The columns of C1, with a fourth row that is 1 for the
+        # slope and 0 for the others.
+        pytest.param(
+            "line_recipe_with_broken_restraint",
+            {
+                "scale": [1, 4, 7, 0],
+                "background": [1, 1, 1, 0],
+                "slope": [0, 2, 4, 1],
+                "intercept": [2, 2, 2, 0],
+            },
+            id="broken-restraint",
+        ),
+    ],
+)
+def test_compute_jacobian(
+    recipe_fixture_name, expected_jacobian_columns, request
+):
+    recipe = request.getfixturevalue(recipe_fixture_name)
+    actual_jacobian = recipe.compute_jacobian()
+    actual_names = recipe.get_names()
+    expected_names = list(expected_jacobian_columns)
+    expected_jacobian = np.column_stack(
+        list(expected_jacobian_columns.values())
+    )
+    assert actual_names == expected_names
+    assert actual_jacobian == pytest.approx(expected_jacobian, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "recipe_fixture_name, expected_call_count",
+    [
+        # Test how many times the Jacobian calculates the line again, right
+        # after the residual at the same values, as least_squares does
+        # C1: The generator gives its derivatives.
+        # Expected: The line isn't calculated again.
+        pytest.param("line_recipe", 0, id="generator-derivatives"),
+        # C2: The generator gives no derivatives.
+        # Expected: The line is calculated once each for the slope and
+        # intercept, the variables that reach it, and not for the scale or
+        # background.
+        pytest.param(
+            "line_recipe_without_derivatives",
+            2,
+            id="generator-without-derivatives",
+        ),
+        # C3: The generator gives only the slope's derivative.
+        # Expected: The line is calculated once, for the intercept.
+        pytest.param(
+            "line_recipe_with_slope_derivative",
+            1,
+            id="generator-with-some-derivatives",
+        ),
+        # C4: The generator gives its derivatives, and the slope breaks a
+        # soft bound.
+        # Expected: The line isn't calculated again, since the restraint's
+        # row is differentiated too.
+        pytest.param(
+            "line_recipe_with_broken_restraint", 0, id="broken-restraint"
+        ),
+        # C5: The generator gives its derivatives, and the slope breaks a
+        # soft bound scaled by the chi^2 per point.
+        # Expected: The line isn't calculated again, since the scaled row
+        # is differentiated through the chi^2 too.
+        pytest.param(
+            "line_recipe_with_broken_scaled_restraint",
+            0,
+            id="broken-scaled-restraint",
+        ),
+    ],
+)
+def test_compute_jacobian_generator_calls(
+    recipe_fixture_name, expected_call_count, request
+):
+    # Calculate the residual, as least_squares does before the Jacobian
+    recipe = request.getfixturevalue(recipe_fixture_name)
+    values = recipe.get_values()
+    recipe.residual(values)
+    generator = recipe.data.line
+    generator.call_count = 0
+    # Compute the Jacobian at the same values
+    recipe.compute_jacobian(values)
+    actual_call_count = generator.call_count
+    assert actual_call_count == expected_call_count
+
+
+def test_compute_jacobian_at_new_values(line_recipe):
+    # Test the Jacobian at values other than the recipe's current ones
+    # C1: A user asks for the Jacobian at scale 1, background 0, slope 2
+    # and intercept 0.5, where the line is [0.5, 2.5, 4.5].
+    # Expected: The recipe takes those values. scale's column is the line,
+    # background's is 1, slope's is scale * x and intercept's is scale.
+    new_values = [1.0, 0.0, 2.0, 0.5]
+    actual_jacobian = line_recipe.compute_jacobian(new_values)
+    actual_values = line_recipe.get_values()
+    expected_jacobian = np.column_stack(
+        [[0.5, 2.5, 4.5], [1, 1, 1], [0, 1, 2], [1, 1, 1]]
+    )
+    assert actual_values == pytest.approx(new_values)
+    assert actual_jacobian == pytest.approx(expected_jacobian)
+
+
+def test_compute_jacobian_at_upper_bound(line_recipe_without_derivatives):
+    # Test the finite-difference fallback for a variable at its upper bound
+    # C1: The generator gives no derivatives, and a user bounds the slope to
+    # [0, 3] while it is 3.
+    # Expected: The generator is never asked for a slope above 3, and the
+    # Jacobian is still that of line_recipe.
+    # Bound the slope and calculate the residual
+    recipe = line_recipe_without_derivatives
+    recipe.slope.bound_range(0.0, 3.0)
+    recipe.residual()
+    generator = recipe.data.line
+    generator.calculated_slopes = []
+    # Compute the Jacobian
+    actual_jacobian = recipe.compute_jacobian()
+    actual_largest_slope = max(generator.calculated_slopes)
+    expected_jacobian = np.column_stack(
+        [[1, 4, 7], [1, 1, 1], [0, 2, 4], [2, 2, 2]]
+    )
+    assert actual_largest_slope <= 3.0
+    assert actual_jacobian == pytest.approx(expected_jacobian, abs=1e-6)
+
+
+def test_compute_jacobian_with_least_squares(line_recipe):
+    # Test a refinement with least_squares given compute_jacobian
+    # C1: A user fixes the scale at 2 and the background at 0.5, then
+    # refines the slope and intercept twice from 3 and 1, first without and
+    # then with jac=recipe.compute_jacobian.
+    # Expected: Both refinements reach the best line through y = 1, 2, 2,
+    # 2 * (0.25 * x + 1/3) + 0.5, and the one with compute_jacobian
+    # calculates the line fewer times.
+    # Fix the scale and background, and refine with finite differences
+    recipe = line_recipe
+    recipe.fix("scale", "background")
+    starting_values = recipe.get_values()
+    generator = recipe.data.line
+    finite_difference_fit = least_squares(recipe.residual, starting_values)
+    finite_difference_call_count = generator.call_count
+    # Refine again from the start with compute_jacobian
+    generator.call_count = 0
+    analytic_fit = least_squares(
+        recipe.residual, starting_values, jac=recipe.compute_jacobian
+    )
+    analytic_call_count = generator.call_count
+    expected_values = [0.25, 1 / 3]
+    assert finite_difference_fit.x == pytest.approx(expected_values)
+    assert analytic_fit.x == pytest.approx(expected_values)
+    assert analytic_call_count < finite_difference_call_count
+
+
+@pytest.mark.parametrize(
+    "restrained, lower_bound, upper_bound, sig, scaled, "
+    "expected_restraint_row",
+    [
+        # Test the Jacobian row of a soft bound, one entry per free variable.
+        # A user restrains line_recipe, and the Jacobian is computed at scale
+        # 1, background 0.5, slope 1 and intercept 1.5. There the model is
+        # x + 2 = [2, 3, 4], its residual against y = 1, 2, 2 is [1, 1, 2],
+        # and the chi^2 per point is 6 / 3 = 2.
+        # C1: The slope of 1 is inside its bounds [0, 2].
+        # Expected: The row is 0.
+        pytest.param(
+            "slope",
+            0.0,
+            2.0,
+            1.0,
+            False,
+            {"scale": 0, "background": 0, "slope": 0, "intercept": 0},
+            id="inside-bounds",
+        ),
+        # C2: The slope of 1 is below its bounds [2, 3] by 1.
+        # Expected: The slope's entry is -1, since raising the slope
+        # shrinks the penalty.
+        pytest.param(
+            "slope",
+            2.0,
+            3.0,
+            1.0,
+            False,
+            {"scale": 0, "background": 0, "slope": -1, "intercept": 0},
+            id="below-lower-bound",
+        ),
+        # C3: The slope of 1 is above its bounds [0, 0.5] by 0.5.
+        # Expected: The slope's entry is 1.
+        pytest.param(
+            "slope",
+            0.0,
+            0.5,
+            1.0,
+            False,
+            {"scale": 0, "background": 0, "slope": 1, "intercept": 0},
+            id="above-upper-bound",
+        ),
+        # C4: The slope of 1 is above its bounds [0, 0.5], with an
+        # uncertainty of 0.5 on the bounds.
+        # Expected: The slope's entry is 1 / 0.5 = 2.
+        pytest.param(
+            "slope",
+            0.0,
+            0.5,
+            0.5,
+            False,
+            {"scale": 0, "background": 0, "slope": 2, "intercept": 0},
+            id="bound-uncertainty",
+        ),
+        # C5: A user restrains the expression slope + intercept, 2.5, to
+        # [0, 2].
+        # Expected: The slope's and intercept's entries are 1.
+        pytest.param(
+            "slope + intercept",
+            0.0,
+            2.0,
+            1.0,
+            False,
+            {"scale": 0, "background": 0, "slope": 1, "intercept": 1},
+            id="restrained-expression",
+        ),
+        # C6: The slope of 1 is inside its bounds [0, 2], and the restraint
+        # is scaled by the chi^2 per point.
+        # Expected: The row is 0.
+        pytest.param(
+            "slope",
+            0.0,
+            2.0,
+            1.0,
+            True,
+            {"scale": 0, "background": 0, "slope": 0, "intercept": 0},
+            id="scaled-inside-bounds",
+        ),
+        # C7: The slope of 1 is above its bounds [0, 0.5] by m = 0.5, and the
+        # restraint is scaled by the chi^2 per point w = 2, so the row is
+        # m * sqrt(w).
+        # Expected: Each entry is dm * sqrt(w) + m * dw / (2 * sqrt(w)),
+        # where dw = 2 * (residual . residual's column) / 3. The residual's
+        # columns are [1.5, 2.5, 3.5] for the scale, 1 for the background,
+        # [0, 1, 2] for the slope and 1 for the intercept, so
+        # residual . column is 11, 4, 5 and 4, and m * dw / (2 * sqrt(w)) is
+        # (residual . column) / (6 * sqrt(2)).
+        pytest.param(
+            "slope",
+            0.0,
+            0.5,
+            1.0,
+            True,
+            {
+                "scale": 11 / (6 * np.sqrt(2)),
+                "background": 4 / (6 * np.sqrt(2)),
+                "slope": np.sqrt(2) + 5 / (6 * np.sqrt(2)),
+                "intercept": 4 / (6 * np.sqrt(2)),
+            },
+            id="scaled-above-upper-bound",
+        ),
+    ],
+)
+def test_compute_jacobian_restraint_row(
+    line_recipe,
+    restrained,
+    lower_bound,
+    upper_bound,
+    sig,
+    scaled,
+    expected_restraint_row,
+):
+    # Restrain the recipe and compute the Jacobian where the model is x + 2
+    line_recipe.add_soft_bounds(
+        restrained,
+        lower_bound=lower_bound,
+        upper_bound=upper_bound,
+        sig=sig,
+        scaled=scaled,
+    )
+    jacobian = line_recipe.compute_jacobian([1.0, 0.5, 1.0, 1.5])
+    # The restraint's row is the last row
+    actual_restraint_row = dict(zip(line_recipe.get_names(), jacobian[-1]))
+    assert actual_restraint_row == pytest.approx(
+        expected_restraint_row, abs=1e-6
+    )

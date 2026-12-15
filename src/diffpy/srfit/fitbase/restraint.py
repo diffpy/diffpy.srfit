@@ -22,7 +22,7 @@ residual equation calculated by a FitRecipe.
 
 __all__ = ["Restraint"]
 
-from numpy import inf
+from numpy import asarray, inf, sqrt, zeros_like
 
 from diffpy.srfit.exceptions import SrFitError
 from diffpy.srfit.fitbase.validatable import Validatable
@@ -116,6 +116,58 @@ class Restraint(Validatable):
             penalty *= w
 
         return penalty
+
+    def compute_residual_derivative(
+        self, eq_derivative, w=1.0, w_derivative=0.0
+    ):
+        """Compute the derivative of the restraint's residual.
+
+        The residual is ``sqrt(penalty(w))``, the restraint's element of
+        ``FitRecipe.residual``: ``excess / sig``, times ``sqrt(w)`` if
+        the restraint is scaled, where ``excess`` is how far the value of
+        ``eq`` is outside the bounds. Its derivative follows by the chain
+        rule from the derivatives of that value and of ``w``. It is 0
+        inside the bounds and at a bound, the limit from inside. For a
+        scaled restraint at ``w = 0``, the term in the derivative of
+        ``w``, which is infinite there, is left out.
+
+        Parameters
+        ----------
+        eq_derivative : float or numpy.ndarray
+            The derivative of the value of ``eq``, for example one entry
+            per free variable of a fit.
+        w : float, optional
+            The point-average chi^2 which scales the penalty if the
+            restraint is scaled (default 1.0).
+        w_derivative : float or numpy.ndarray, optional
+            The derivative of ``w``, laid out as ``eq_derivative``
+            (default 0.0). It is used only if the restraint is scaled.
+
+        Returns
+        -------
+        numpy.ndarray
+            The derivative of the residual, laid out as
+            ``eq_derivative``.
+        """
+        eq_derivative = asarray(eq_derivative, dtype=float)
+        val = self.eq()
+        if val < self.lower_bound:
+            excess = self.lower_bound - val
+            excess_derivative = -eq_derivative
+        elif val > self.upper_bound:
+            excess = val - self.upper_bound
+            excess_derivative = eq_derivative
+        else:
+            return zeros_like(eq_derivative)
+        derivative = excess_derivative / self.sig
+        if not self.scaled:
+            return derivative
+        derivative = derivative * sqrt(w)
+        if w > 0:
+            derivative = derivative + (
+                excess / self.sig * w_derivative / (2 * sqrt(w))
+            )
+        return derivative
 
     def _validate(self):
         """Validate my state.

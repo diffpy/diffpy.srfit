@@ -45,9 +45,9 @@ from numpy import (
     dot,
     finfo,
     isinf,
-    prod,
     ravel,
     shape,
+    size,
     sqrt,
     zeros,
 )
@@ -562,14 +562,19 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
         )
 
         # Calculate the point-average chi^2 over the points with weight
-        unweighted_count = 0
-        for con in self._contributions.values():
-            unweighted_count += count_nonzero(isinf(con.profile.dy))
-        w = dot(chiv, chiv) / (len(chiv) - unweighted_count)
+        weighted_point_count = len(chiv) - self._get_unweighted_point_count()
+        w = dot(chiv, chiv) / weighted_point_count
         # Now we must append the restraints
         penalties = [sqrt(res.penalty(w)) for res in self._restraintlist]
         chiv = concatenate([chiv, penalties])
         return chiv
+
+    def _get_unweighted_point_count(self):
+        """Return the number of points with no weight (infinite dy)."""
+        unweighted_count = 0
+        for con in self._contributions.values():
+            unweighted_count += count_nonzero(isinf(con.profile.dy))
+        return unweighted_count
 
     def scalar_residual(self, p=[]):
         """Calculate the scalar residual to be optimized.
@@ -633,14 +638,15 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
         method to ``scipy.optimize.least_squares`` as ``jac`` with
         ``residual`` as the function to minimize. The derivatives are
         built by the chain rule through the constraints, the
-        contribution and residual equations and the contribution
-        weights, from the derivatives that ProfileGenerators give in
-        ``compute_derivatives``. A variable whose derivative can't be
-        built that way is differentiated by a forward difference of the
-        residual, stepped away from any bound it is at. This is the case
-        for a variable that reaches a generator without its derivative,
-        a Calculator, an operation with no derivative rule (such as
-        ``convolve`` or a registered Python function) or a restraint.
+        contribution and residual equations, the contribution weights
+        and the restraints, from the derivatives that ProfileGenerators
+        give in ``compute_derivatives``. A variable whose derivative
+        can't be built that way is differentiated by a forward
+        difference of the residual, stepped away from any bound it is
+        at. This is the case for a variable that reaches a generator
+        without its derivative, a Calculator, or an operation with no
+        derivative rule (such as ``convolve`` or a registered Python
+        function).
         The fit hooks are not called.
 
         Parameters
@@ -683,29 +689,46 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
                 contribution._reseq, parameter_tangents
             )
             unresolved_columns.update(unresolved)
-            residual_shape = shape(contribution._reseq())
-            residual_blocks.append((weight, residual_shape, tangent))
-        for restraint in self._restraintlist:
-            if restraint.scaled:
-                unresolved_columns.update(range(column_count))
-                continue
-            tangent, unresolved = _differentiate_with_generators(
-                restraint.eq, parameter_tangents
-            )
-            unresolved_columns.update(tangent)
-            unresolved_columns.update(unresolved)
-        row_count = len(self._restraintlist)
-        for _, residual_shape, _ in residual_blocks:
-            row_count += prod(residual_shape, dtype=int)
-        jacobian = zeros((row_count, column_count))
+            residual_blocks.append((weight, contribution._reseq(), tangent))
+        chiv = concatenate(
+            [
+                weight * ravel(residual)
+                for weight, residual, _ in residual_blocks
+            ]
+        )
+        jacobian = zeros((len(chiv) + len(self._restraintlist), column_count))
         first_row = 0
-        for weight, residual_shape, tangent in residual_blocks:
-            last_row = first_row + prod(residual_shape, dtype=int)
+        for weight, residual, tangent in residual_blocks:
+            last_row = first_row + size(residual)
             for column, column_tangent in tangent.items():
                 jacobian[first_row:last_row, column] = weight * ravel(
-                    broadcast_to(column_tangent, residual_shape)
+                    broadcast_to(column_tangent, shape(residual))
                 )
             first_row = last_row
+        # A scaled restraint's row depends on the chi^2 per point w over
+        # the points with weight, whose derivative is 2 chiv . J / count.
+        weighted_point_count = len(chiv) - self._get_unweighted_point_count()
+        chi2_per_point = dot(chiv, chiv) / weighted_point_count
+        chi2_per_point_derivative = 0.0
+        if any(restraint.scaled for restraint in self._restraintlist):
+            chi2_per_point_derivative = (
+                2 * dot(chiv, jacobian[: len(chiv)]) / weighted_point_count
+            )
+        for index, restraint in enumerate(self._restraintlist):
+            restrained_tangent, unresolved = _differentiate_with_generators(
+                restraint.eq, parameter_tangents
+            )
+            unresolved_columns.update(unresolved)
+            restrained_derivative = zeros(column_count)
+            for column, column_tangent in restrained_tangent.items():
+                restrained_derivative[column] = column_tangent
+            jacobian[len(chiv) + index] = (
+                restraint.compute_residual_derivative(
+                    restrained_derivative,
+                    w=chi2_per_point,
+                    w_derivative=chi2_per_point_derivative,
+                )
+            )
         self._fill_finite_difference_columns(
             jacobian, sorted(unresolved_columns)
         )

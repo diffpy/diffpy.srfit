@@ -10,11 +10,13 @@ from numpy import arange, array, exp, full_like, linspace, pi, sin
 import diffpy.srfit.equation.literals as literals
 from diffpy.srfit import (
     FitContribution,
+    FitHook,
     FitRecipe,
     Profile,
     ProfileGenerator,
     SimpleRecipe,
 )
+from diffpy.srfit.fitbase.parameter import ParameterProxy
 
 logger = logging.getLogger(__name__)
 
@@ -711,6 +713,27 @@ def linear_recipe():
     return recipe
 
 
+class FitHookCounter(FitHook):
+    """Count the residual calls a fit hook is told about, in
+    ``precall_count`` and ``postcall_count``."""
+
+    def __init__(self):
+        self.precall_count = 0
+        self.postcall_count = 0
+
+    def precall(self, recipe):
+        self.precall_count += 1
+
+    def postcall(self, recipe, chiv):
+        self.postcall_count += 1
+
+
+@pytest.fixture
+def fit_hook_counter():
+    """Return a fit hook that counts its precall and postcall calls."""
+    return FitHookCounter()
+
+
 class LineGenerator(ProfileGenerator):
     """Calculate a straight line, slope * x + intercept.
 
@@ -866,6 +889,38 @@ def line_recipe_with_constrained_variable():
     recipe.add_variable(generator.slope)
     recipe.create_new_variable("w", 1.0)
     recipe.add_constraint(generator.slope, "2 * w + 1")
+    return recipe
+
+
+@pytest.fixture
+def line_recipe_with_background_on_slope_alias():
+    """Return ``line_recipe`` with the background constrained to a
+    second proxy of the slope, ``gradient``.
+
+    The free variables are those of ``line_recipe``, and the background
+    is 3, the slope's value.
+    """
+    generator = LineGeneratorWithDerivatives()
+    recipe = _build_line_recipe(generator)
+    recipe.add_variable(generator.slope)
+    recipe.add_variable(generator.intercept)
+    gradient = ParameterProxy("gradient", generator.slope)
+    recipe.add_constraint(recipe.data.background, gradient)
+    return recipe
+
+
+@pytest.fixture
+def line_recipe_with_generator_slope_alias():
+    """Return ``line_recipe_with_background_on_slope_alias``, with the
+    generator holding ``gradient`` next to its slope, as structure
+    parameter sets do for names such as ``occ``."""
+    generator = LineGeneratorWithDerivatives()
+    gradient = ParameterProxy("gradient", generator.slope)
+    generator.add_parameter(gradient)
+    recipe = _build_line_recipe(generator)
+    recipe.add_variable(generator.slope)
+    recipe.add_variable(generator.intercept)
+    recipe.add_constraint(recipe.data.background, gradient)
     return recipe
 
 

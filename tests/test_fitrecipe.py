@@ -1490,6 +1490,36 @@ def test_residual_with_restraint_and_points_with_no_weight(
             },
             id="broken-restraint",
         ),
+        # C12: A user constrains the background to gradient, a second proxy
+        # of the slope, so the background is 3.
+        # Expected: The constraint sets the background, so background's
+        # column is 0, and slope's column gains the background's 1: scale *
+        # x + 1.
+        pytest.param(
+            "line_recipe_with_background_on_slope_alias",
+            {
+                "scale": [1, 4, 7],
+                "background": [0, 0, 0],
+                "slope": [1, 3, 5],
+                "intercept": [2, 2, 2],
+            },
+            id="alias-proxy",
+        ),
+        # C13: The generator holds gradient next to its slope, as structure
+        # parameter sets do for names such as occ, and a user constrains the
+        # background to gradient.
+        # Expected: The columns of C12. The generator is asked for the
+        # slope's derivative once, not again for gradient.
+        pytest.param(
+            "line_recipe_with_generator_slope_alias",
+            {
+                "scale": [1, 4, 7],
+                "background": [0, 0, 0],
+                "slope": [1, 3, 5],
+                "intercept": [2, 2, 2],
+            },
+            id="alias-proxy-in-generator",
+        ),
     ],
 )
 def test_compute_jacobian(
@@ -1561,6 +1591,39 @@ def test_compute_jacobian_generator_calls(
     recipe.compute_jacobian(values)
     actual_call_count = generator.call_count
     assert actual_call_count == expected_call_count
+
+
+@pytest.mark.parametrize(
+    "recipe_fixture_name",
+    [
+        # Test that computing the Jacobian doesn't call the fit hooks, so they
+        # count and report only the residual calls of the refinement
+        # C1: The generator gives its derivatives.
+        # Expected: The hook isn't called.
+        pytest.param("line_recipe", id="generator-derivatives"),
+        # C2: The generator gives no derivatives, so the slope and intercept
+        # columns come from finite differences of the residual.
+        # Expected: The hook still isn't called.
+        pytest.param(
+            "line_recipe_without_derivatives",
+            id="generator-without-derivatives",
+        ),
+    ],
+)
+def test_compute_jacobian_fit_hook_calls(
+    recipe_fixture_name, fit_hook_counter, request
+):
+    # Add a fit hook that counts its calls
+    recipe = request.getfixturevalue(recipe_fixture_name)
+    recipe.push_fit_hook(fit_hook_counter)
+    # Compute the Jacobian
+    recipe.compute_jacobian()
+    actual_precall_count = fit_hook_counter.precall_count
+    actual_postcall_count = fit_hook_counter.postcall_count
+    expected_precall_count = 0
+    expected_postcall_count = 0
+    assert actual_precall_count == expected_precall_count
+    assert actual_postcall_count == expected_postcall_count
 
 
 def test_compute_jacobian_at_new_values(line_recipe):

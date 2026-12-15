@@ -705,26 +705,30 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
                     broadcast_to(column_tangent, shape(residual))
                 )
             first_row = last_row
+        # A scaled restraint's row depends on the chi^2 per point w over
+        # the points with weight, whose derivative is 2 chiv . J / count.
         weighted_point_count = len(chiv) - self._get_unweighted_point_count()
         chi2_per_point = dot(chiv, chiv) / weighted_point_count
-        chi2_per_point_tangent = {}
-        for column in range(column_count):
-            chi2_per_point_tangent[column] = (
-                2 * dot(chiv, jacobian[: len(chiv), column])
-            ) / weighted_point_count
+        chi2_per_point_derivative = 0.0
+        if any(restraint.scaled for restraint in self._restraintlist):
+            chi2_per_point_derivative = (
+                2 * dot(chiv, jacobian[: len(chiv)]) / weighted_point_count
+            )
         for index, restraint in enumerate(self._restraintlist):
             restrained_tangent, unresolved = _differentiate_with_generators(
                 restraint.eq, parameter_tangents
             )
             unresolved_columns.update(unresolved)
-            restraint_tangent = _get_restraint_tangent(
-                restraint,
-                restrained_tangent,
-                chi2_per_point,
-                chi2_per_point_tangent,
+            restrained_derivative = zeros(column_count)
+            for column, column_tangent in restrained_tangent.items():
+                restrained_derivative[column] = column_tangent
+            jacobian[len(chiv) + index] = (
+                restraint.compute_residual_derivative(
+                    restrained_derivative,
+                    w=chi2_per_point,
+                    w_derivative=chi2_per_point_derivative,
+                )
             )
-            for column, column_tangent in restraint_tangent.items():
-                jacobian[len(chiv) + index, column] = column_tangent
         self._fill_finite_difference_columns(
             jacobian, sorted(unresolved_columns)
         )
@@ -2076,41 +2080,6 @@ def _differentiate_with_generators(literal, parameter_tangents):
     tangent, unresolved = differentiate(literal, seed_tangents)
     unresolved_columns.update(unresolved)
     return tangent, unresolved_columns
-
-
-def _get_restraint_tangent(
-    restraint, restrained_tangent, chi2_per_point, chi2_per_point_tangent
-):
-    # Return the tangent of the restraint's row, sqrt(penalty(w)), from
-    # the tangent of its restrained value and, for a scaled restraint,
-    # the chi^2 per point w and its tangent. The row is
-    # excess / sig * sqrt(w if scaled), where excess is how far the
-    # value is outside its bounds; it is 0 inside them, and at a bound.
-    restrained_value = restraint.eq()
-    if restrained_value < restraint.lower_bound:
-        excess = restraint.lower_bound - restrained_value
-        excess_sign = -1.0
-    elif restrained_value > restraint.upper_bound:
-        excess = restrained_value - restraint.upper_bound
-        excess_sign = 1.0
-    else:
-        return {}
-    scale_factor = 1.0
-    if restraint.scaled:
-        scale_factor = sqrt(chi2_per_point)
-    restraint_tangent = {}
-    for column, column_tangent in restrained_tangent.items():
-        restraint_tangent[column] = (
-            excess_sign * column_tangent / restraint.sig * scale_factor
-        )
-    if not restraint.scaled or chi2_per_point == 0:
-        return restraint_tangent
-    excess_factor = excess / restraint.sig / (2 * sqrt(chi2_per_point))
-    for column, column_tangent in chi2_per_point_tangent.items():
-        restraint_tangent[column] = (
-            restraint_tangent.get(column, 0.0) + excess_factor * column_tangent
-        )
-    return restraint_tangent
 
 
 def _get_parameter_set_tangents(parameter_set, parameter_tangents):

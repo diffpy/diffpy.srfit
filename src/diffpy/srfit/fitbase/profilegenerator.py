@@ -149,6 +149,32 @@ class ProfileGenerator(Operator, ParameterSet):
         """
         return x
 
+    def compute_derivatives(self, x, parameters):
+        """Compute the profile's derivatives with respect to Parameters.
+
+        Override this method to give ``FitRecipe.compute_jacobian``
+        analytic derivatives. A Parameter left out of the returned dict
+        is differentiated by finite differences, so a generator can
+        return the derivatives it knows and leave out the rest. The
+        base class returns an empty dict.
+
+        Parameters
+        ----------
+        x : numpy.ndarray
+            The points the profile is calculated at.
+        parameters : list of Parameter
+            The generator's own Parameters that free variables of the
+            fit reach, directly or through constraints.
+
+        Returns
+        -------
+        dict
+            The derivative of the profile at ``x`` for each Parameter
+            the generator can differentiate, keyed by Parameter.
+        """
+        derivatives = {}
+        return derivatives
+
     # No need to overload anything below here
 
     def operation(self):

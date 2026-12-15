@@ -90,3 +90,19 @@ def test_pickling(generator_and_profile):
     actual_call_value = unpickled_generator(3 * profile.x)
     expected_call_value = 3 * profile.x
     assert array_equal(actual_call_value, expected_call_value)
+
+
+def test_compute_derivatives_not_overridden(line_recipe_without_derivatives):
+    # Test the derivatives of a generator that doesn't override
+    # compute_derivatives
+    # C1: A user's line generator only overrides __call__, and its
+    # derivatives are asked for its slope and intercept.
+    # Expected: It gives no derivatives (an empty dict), so FitRecipe
+    # differentiates its Parameters by finite differences.
+    generator = line_recipe_without_derivatives.data.line
+    parameters = [generator.slope, generator.intercept]
+    actual_derivatives = generator.compute_derivatives(
+        arange(0, 1, 0.1), parameters
+    )
+    expected_derivatives = {}
+    assert actual_derivatives == expected_derivatives

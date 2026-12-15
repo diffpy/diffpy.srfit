@@ -37,11 +37,29 @@ __all__ = ["FitRecipe"]
 from collections import OrderedDict
 from pathlib import Path
 
-from numpy import array, concatenate, count_nonzero, dot, isinf, sqrt
+from numpy import (
+    array,
+    broadcast_to,
+    concatenate,
+    count_nonzero,
+    dot,
+    finfo,
+    isinf,
+    prod,
+    ravel,
+    shape,
+    sqrt,
+    zeros,
+)
 
 import diffpy.srfit.util.inpututils as utils
+from diffpy.srfit.equation import Equation
+from diffpy.srfit.equation.literals import Argument
+from diffpy.srfit.equation.visitors import differentiate
 from diffpy.srfit.fitbase.fithook import PrintFitHook
 from diffpy.srfit.fitbase.parameter import ParameterProxy
+from diffpy.srfit.fitbase.parameterset import ParameterSet
+from diffpy.srfit.fitbase.profilegenerator import ProfileGenerator
 from diffpy.srfit.fitbase.recipeorganizer import RecipeOrganizer
 from diffpy.srfit.interface import _fitrecipe_interface
 from diffpy.srfit.util.tagmanager import TagManager
@@ -516,14 +534,25 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
         for fithook in self.fithooks:
             fithook.precall(self)
 
-        # Update the variable parameters.
-        self._apply_values(p)
+        self._update_values(p)
+        chiv = self._calculate_residual()
 
-        # Update the constraints. These are ordered such that the list only
-        # needs to be cycled once.
+        for fithook in self.fithooks:
+            fithook.postcall(self, chiv)
+
+        return chiv
+
+    def _update_values(self, p):
+        """Apply the variable values and update the constraints."""
+        self._apply_values(p)
+        # The constraints are ordered such that the list only needs to be
+        # cycled once.
         for con in self._oconstraints:
             con.update()
+        return
 
+    def _calculate_residual(self):
+        """Calculate the residual without calling the fit hooks."""
         # Calculate the bare chiv
         chiv = concatenate(
             [
@@ -540,10 +569,6 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
         # Now we must append the restraints
         penalties = [sqrt(res.penalty(w)) for res in self._restraintlist]
         chiv = concatenate([chiv, penalties])
-
-        for fithook in self.fithooks:
-            fithook.postcall(self, chiv)
-
         return chiv
 
     def scalar_residual(self, p=[]):
@@ -599,6 +624,138 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
             The scalar residual, ``dot(chiv, chiv)``.
         """
         return self.scalar_residual(p)
+
+    def compute_jacobian(self, p=[]):
+        """Compute the Jacobian of the residual.
+
+        The Jacobian holds the derivative of each element of
+        ``residual`` with respect to each free variable. Pass this
+        method to ``scipy.optimize.least_squares`` as ``jac`` with
+        ``residual`` as the function to minimize. The derivatives are
+        built by the chain rule through the constraints, the
+        contribution and residual equations and the contribution
+        weights, from the derivatives that ProfileGenerators give in
+        ``compute_derivatives``. A variable whose derivative can't be
+        built that way is differentiated by a forward difference of the
+        residual, stepped away from any bound it is at. This is the case
+        for a variable that reaches a generator without its derivative,
+        a Calculator, an operation with no derivative rule (such as
+        ``convolve`` or a registered Python function) or a restraint.
+        The fit hooks are not called.
+
+        Parameters
+        ----------
+        p : list or numpy.ndarray
+            The list of current variable values, provided in the same order
+            as the ``_parameters`` list. If ``p`` is an empty iterable
+            (default), then it is assumed that the parameters have already
+            been updated in some other way, and the explicit update within
+            this function is skipped.
+
+        Returns
+        -------
+        jacobian : numpy.ndarray
+            The derivative of each element of ``residual`` (rows) with
+            respect to each free variable, in the order of
+            ``get_values`` (columns).
+
+        Examples
+        --------
+        Refine a recipe with ``least_squares`` and the Jacobian:
+
+        >>> from scipy.optimize import least_squares
+        >>> least_squares(
+        ...     recipe.residual,
+        ...     recipe.get_values(),
+        ...     jac=recipe.compute_jacobian,
+        ...     bounds=recipe.get_bounds_array(),
+        ... )
+        """
+        self._prepare()
+        self._update_values(p)
+        column_count = len(self.get_values())
+        parameter_tangents, unresolved_columns = self._get_parameter_tangents()
+        residual_blocks = []
+        for weight, contribution in zip(
+            self._weights, self._contributions.values()
+        ):
+            tangent, unresolved = _differentiate_with_generators(
+                contribution._reseq, parameter_tangents
+            )
+            unresolved_columns.update(unresolved)
+            residual_shape = shape(contribution._reseq())
+            residual_blocks.append((weight, residual_shape, tangent))
+        for restraint in self._restraintlist:
+            if restraint.scaled:
+                unresolved_columns.update(range(column_count))
+                continue
+            tangent, unresolved = _differentiate_with_generators(
+                restraint.eq, parameter_tangents
+            )
+            unresolved_columns.update(tangent)
+            unresolved_columns.update(unresolved)
+        row_count = len(self._restraintlist)
+        for _, residual_shape, _ in residual_blocks:
+            row_count += prod(residual_shape, dtype=int)
+        jacobian = zeros((row_count, column_count))
+        first_row = 0
+        for weight, residual_shape, tangent in residual_blocks:
+            last_row = first_row + prod(residual_shape, dtype=int)
+            for column, column_tangent in tangent.items():
+                jacobian[first_row:last_row, column] = weight * ravel(
+                    broadcast_to(column_tangent, residual_shape)
+                )
+            first_row = last_row
+        self._fill_finite_difference_columns(
+            jacobian, sorted(unresolved_columns)
+        )
+        return jacobian
+
+    def _get_parameter_tangents(self):
+        """Return the tangent of each Parameter free variables reach."""
+        # The tangents are keyed by innermost Parameter (see
+        # _get_innermost_parameter), so that every ParameterProxy of a
+        # Parameter finds the same tangent. A constrained Parameter takes
+        # its constraint's tangent. The columns that reach a constraint with
+        # no derivative rule are returned too.
+        parameter_tangents = {}
+        unresolved_columns = set()
+        free_variables = [
+            var for var in self._parameters.values() if self.is_free(var)
+        ]
+        for column, variable in enumerate(free_variables):
+            parameter_tangents[_get_innermost_parameter(variable)] = {
+                column: 1.0
+            }
+        for con in self._oconstraints:
+            tangent, unresolved = _differentiate_with_generators(
+                con.eq, parameter_tangents
+            )
+            unresolved_columns.update(unresolved)
+            parameter_tangents[_get_innermost_parameter(con.par)] = tangent
+        return parameter_tangents, unresolved_columns
+
+    def _fill_finite_difference_columns(self, jacobian, columns):
+        """Fill columns of the Jacobian by forward differences."""
+        # The residual is calculated without the fit hooks, which count and
+        # report the refinement's residual calls. A variable at its upper
+        # bound is stepped backward.
+        if not columns:
+            return
+        values = array(self.get_values(), dtype=float)
+        _, upper_bounds = self.get_bounds_array()
+        base_residual = self._calculate_residual()
+        for column in columns:
+            step = sqrt(finfo(float).eps) * max(1.0, abs(values[column]))
+            if values[column] + step > upper_bounds[column]:
+                step = -step
+            stepped_values = values.copy()
+            stepped_values[column] += step
+            self._update_values(stepped_values)
+            stepped_residual = self._calculate_residual()
+            jacobian[:, column] = (stepped_residual - base_residual) / step
+        self._update_values(values)
+        return
 
     def _prepare(self):
         """Prepare for the residual calculation, if necessary.
@@ -1860,6 +2017,110 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
         change."""
         self._ready = False
         return
+
+
+def _get_innermost_parameter(parameter):
+    # A ParameterProxy shares its value with the Parameter it wraps, which
+    # can be a proxy itself, so derivatives are tracked for the Parameter at
+    # the end of the chain.
+    while isinstance(parameter, ParameterProxy):
+        parameter = parameter.par
+    return parameter
+
+
+def _differentiate_with_generators(literal, parameter_tangents):
+    # Seed each Parameter in the tree with the tangent of its innermost
+    # Parameter, and each ProfileGenerator with the derivatives it gives.
+    # The columns of the Parameters a generator leaves out, and of the
+    # Parameters of any other ParameterSet operator such as a Calculator,
+    # are unresolved. compute_jacobian fills a column that is unresolved
+    # anywhere by finite differences over every row, so the tangent
+    # returned can still hold entries for it.
+    arguments, parameter_sets = _find_arguments_and_parameter_sets(literal)
+    seed_tangents = {}
+    unresolved_columns = set()
+    for argument in arguments:
+        tangent = parameter_tangents.get(_get_innermost_parameter(argument))
+        if tangent:
+            seed_tangents[argument] = tangent
+    for parameter_set in parameter_sets:
+        set_tangents = _get_parameter_set_tangents(
+            parameter_set, parameter_tangents
+        )
+        if isinstance(parameter_set, ProfileGenerator):
+            seed_tangents[parameter_set] = _get_generator_tangent(
+                parameter_set, set_tangents, unresolved_columns
+            )
+            continue
+        for tangent in set_tangents.values():
+            unresolved_columns.update(tangent)
+    tangent, unresolved = differentiate(literal, seed_tangents)
+    unresolved_columns.update(unresolved)
+    return tangent, unresolved_columns
+
+
+def _get_parameter_set_tangents(parameter_set, parameter_tangents):
+    # Return the tangent of each of the set's Parameters that free
+    # variables reach, keyed by the set's own Parameter. A Parameter the
+    # set holds under two names, such as "occ" for "occupancy", is kept
+    # once, under the first.
+    set_tangents = {}
+    innermost_parameters = set()
+    for parameter in parameter_set.iterate_over_parameters():
+        innermost_parameter = _get_innermost_parameter(parameter)
+        tangent = parameter_tangents.get(innermost_parameter)
+        if not tangent or innermost_parameter in innermost_parameters:
+            continue
+        innermost_parameters.add(innermost_parameter)
+        set_tangents[parameter] = tangent
+    return set_tangents
+
+
+def _get_generator_tangent(generator, set_tangents, unresolved_columns):
+    # Chain the generator's derivatives with its Parameters' tangents,
+    # adding the columns of the Parameters it gives no derivative for to
+    # unresolved_columns.
+    generator_tangent = {}
+    if not set_tangents:
+        return generator_tangent
+    derivatives = generator.compute_derivatives(
+        generator.profile.x, list(set_tangents)
+    )
+    for parameter, tangent in set_tangents.items():
+        if parameter not in derivatives:
+            unresolved_columns.update(tangent)
+            continue
+        for column, column_tangent in tangent.items():
+            contribution = derivatives[parameter] * column_tangent
+            generator_tangent[column] = (
+                generator_tangent.get(column, 0.0) + contribution
+            )
+    return generator_tangent
+
+
+def _find_arguments_and_parameter_sets(literal):
+    # Return the Arguments in the tree, and the operators that hold their
+    # own Parameters, such as ProfileGenerators and Calculators, each once.
+    # A subtree used more than once, such as a string function, is walked
+    # once.
+    arguments = []
+    parameter_sets = []
+    visited = set()
+    literals_to_visit = [literal]
+    while literals_to_visit:
+        current = literals_to_visit.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        if isinstance(current, ParameterSet):
+            parameter_sets.append(current)
+        elif isinstance(current, Equation):
+            literals_to_visit.append(current.root)
+        elif isinstance(current, Argument):
+            arguments.append(current)
+        else:
+            literals_to_visit.extend(getattr(current, "args", []))
+    return arguments, parameter_sets
 
 
 # End of file

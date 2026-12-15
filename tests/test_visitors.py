@@ -589,6 +589,34 @@ def test_differentiate_registered_string_function():
     assert actual_unresolved_columns == set()
 
 
+def test_differentiate_reused_string_function():
+    # Test that a string function used more than once is differentiated
+    # once, so nested reuse doesn't take exponential time
+    # C1: A user registers f1 = a + a, then each of 30 functions adds the
+    # previous one to itself, f2 = f1 + f1 and so on, with a = 0.5 free.
+    # Expected: The column is 2**30. Differentiating every use separately
+    # would take 2**30 visits and never finish.
+    factory = EquationFactory()
+    _register_arguments(factory, {"a": 0.5})
+    previous_name = "a"
+    for level in range(1, 31):
+        function_name = f"f{level}"
+        string_function = factory.make_equation(
+            f"{previous_name} + {previous_name}"
+        )
+        factory.register_operator(function_name, string_function)
+        previous_name = function_name
+    equation = factory.make_equation(previous_name)
+    seed_tangents = _get_seed_tangents(factory, {"a": {0: 1.0}})
+    actual_tangent, actual_unresolved_columns = visitors.differentiate(
+        equation, seed_tangents
+    )
+    expected_tangent = {0: 2.0**30}
+    assert actual_tangent.keys() == expected_tangent.keys()
+    assert numpy.allclose(actual_tangent[0], expected_tangent[0])
+    assert actual_unresolved_columns == set()
+
+
 @pytest.mark.parametrize(
     "equation_string, expected_tangent, expected_unresolved_columns",
     [

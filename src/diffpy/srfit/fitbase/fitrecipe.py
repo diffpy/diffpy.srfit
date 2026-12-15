@@ -37,7 +37,20 @@ __all__ = ["FitRecipe"]
 from collections import OrderedDict
 from pathlib import Path
 
-import numpy as np
+from numpy import (
+    array,
+    broadcast_to,
+    concatenate,
+    count_nonzero,
+    dot,
+    finfo,
+    isinf,
+    prod,
+    ravel,
+    shape,
+    sqrt,
+    zeros,
+)
 
 import diffpy.srfit.util.inpututils as utils
 from diffpy.srfit.equation import Equation
@@ -209,7 +222,7 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
         doc="names of the fixed refinable variables",
     )
     fixedvalues = property(
-        lambda self: np.array(
+        lambda self: array(
             [
                 v.value
                 for v in self._parameters.values()
@@ -529,7 +542,7 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
             con.update()
 
         # Calculate the bare chiv
-        chiv = np.concatenate(
+        chiv = concatenate(
             [
                 wi * ci.residual().flatten()
                 for wi, ci in zip(self._weights, self._contributions.values())
@@ -539,11 +552,11 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
         # Calculate the point-average chi^2 over the points with weight
         unweighted_count = 0
         for con in self._contributions.values():
-            unweighted_count += np.count_nonzero(np.isinf(con.profile.dy))
-        w = np.dot(chiv, chiv) / (len(chiv) - unweighted_count)
+            unweighted_count += count_nonzero(isinf(con.profile.dy))
+        w = dot(chiv, chiv) / (len(chiv) - unweighted_count)
         # Now we must append the restraints
-        penalties = [np.sqrt(res.penalty(w)) for res in self._restraintlist]
-        chiv = np.concatenate([chiv, penalties])
+        penalties = [sqrt(res.penalty(w)) for res in self._restraintlist]
+        chiv = concatenate([chiv, penalties])
 
         for fithook in self.fithooks:
             fithook.postcall(self, chiv)
@@ -576,7 +589,7 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
         ``dot(chiv, chiv) = chi^2 + restraints``.
         """
         chiv = self.residual(p)
-        return np.dot(chiv, chiv)
+        return dot(chiv, chiv)
 
     @deprecated(scalarResidual_dep_msg)
     def scalarResidual(self, p=[]):
@@ -651,7 +664,7 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
                 contribution._reseq, seed_tangents
             )
             unresolved_columns.update(unresolved)
-            residual_shape = np.shape(contribution._reseq())
+            residual_shape = shape(contribution._reseq())
             residual_blocks.append((weight, residual_shape, tangent))
         for restraint in self._restraintlist:
             if restraint.scaled:
@@ -664,14 +677,14 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
             unresolved_columns.update(unresolved)
         row_count = len(self._restraintlist)
         for _, residual_shape, _ in residual_blocks:
-            row_count += np.prod(residual_shape, dtype=int)
-        jacobian = np.zeros((row_count, column_count))
+            row_count += prod(residual_shape, dtype=int)
+        jacobian = zeros((row_count, column_count))
         first_row = 0
         for weight, residual_shape, tangent in residual_blocks:
-            last_row = first_row + np.prod(residual_shape, dtype=int)
+            last_row = first_row + prod(residual_shape, dtype=int)
             for column, column_tangent in tangent.items():
-                jacobian[first_row:last_row, column] = weight * np.ravel(
-                    np.broadcast_to(column_tangent, residual_shape)
+                jacobian[first_row:last_row, column] = weight * ravel(
+                    broadcast_to(column_tangent, residual_shape)
                 )
             first_row = last_row
         self._fill_finite_difference_columns(
@@ -705,11 +718,11 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
         bound."""
         if not columns:
             return
-        values = np.array(self.get_values(), dtype=float)
+        values = array(self.get_values(), dtype=float)
         _, upper_bounds = self.get_bounds_array()
         base_residual = self.residual(values)
         for column in columns:
-            step = np.sqrt(np.finfo(float).eps) * max(1.0, abs(values[column]))
+            step = sqrt(finfo(float).eps) * max(1.0, abs(values[column]))
             if values[column] + step > upper_bounds[column]:
                 step = -step
             stepped_values = values.copy()
@@ -1402,7 +1415,7 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
             The array containing the current values of all free
             variables in the fit recipe.
         """
-        values_array = np.array(
+        values_array = array(
             [v.value for v in self._parameters.values() if self.is_free(v)]
         )
         return values_array
@@ -1473,8 +1486,8 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
             as ``get_names`` and ``get_values``.
         """
         bounds = self.get_bounds_pairs()
-        lower_bounds = np.array([b[0] for b in bounds])
-        upper_bounds = np.array([b[1] for b in bounds])
+        lower_bounds = array([b[0] for b in bounds])
+        upper_bounds = array([b[1] for b in bounds])
         return lower_bounds, upper_bounds
 
     @deprecated(getBounds2_dep_msg)

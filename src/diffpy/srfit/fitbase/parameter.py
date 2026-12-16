@@ -261,11 +261,13 @@ class Parameter(_parameter_interface, Argument, Validatable):
 class ParameterProxy(Parameter):
     """A Parameter proxy for another parameter.
 
-    This allows for the same parameter to have multiple names. The value,
-    constant flag, constrained flag, bounds and observers all belong to
-    the proxied Parameter. The ``set_value``, ``get_value``,
-    ``set_constant``, ``bound_range`` and ``bound_window`` methods forward
-    to the proxied Parameter and share its docstrings.
+    This allows for the same parameter to have multiple names, and, with
+    a factor, the same quantity in other units, such as Biso, which is
+    8 pi^2 times Uiso. The value, constant flag, constrained flag, bounds
+    and observers all belong to the proxied Parameter. The proxy reads
+    them as the Parameter's times the factor, and the ``set_value``,
+    ``set_constant``, ``bound_range`` and ``bound_window`` methods divide
+    by the factor before they forward to the proxied Parameter.
 
     Attributes
     ----------
@@ -274,13 +276,17 @@ class ParameterProxy(Parameter):
         RecipeOrganizer and should be valid attribute names.
     par : Parameter
         The Parameter this is a proxy for.
+    factor : float
+        The factor that converts the proxied Parameter's value to the
+        proxy's.
     constrained : bool
         The flag indicating if the proxied Parameter is constrained.
     bounds : list
-        The lower and upper bounds of the proxied Parameter.
+        The lower and upper bounds of the proxied Parameter, times the
+        factor.
     """
 
-    def __init__(self, name, par):
+    def __init__(self, name, par, factor=1.0):
         """Initialize the ParameterProxy.
 
         Parameters
@@ -289,16 +295,26 @@ class ParameterProxy(Parameter):
             The name of this ParameterProxy.
         par : Parameter
             The Parameter this is a proxy for.
+        factor : float, optional
+            The factor that converts the proxied Parameter's value to the
+            proxy's, so the proxy's value is ``factor * par.value``
+            (default 1, the same value). It must be positive.
 
         Raises
         ------
         ValueError
-            If the name is not a valid attribute identifier.
+            If the name is not a valid attribute identifier, or the
+            factor is not positive.
         """
         validate_name(name)
-
+        if not factor > 0:
+            raise ValueError(
+                f"The factor of ParameterProxy '{name}' is {factor}, but it "
+                "must be positive. Give a factor greater than 0."
+            )
         self.name = name
         self.par = par
+        self.factor = factor
         return
 
     # define properties to use attributes of the proxied Parameter -----------
@@ -316,17 +332,26 @@ class ParameterProxy(Parameter):
 
     @property
     def bounds(self):
-        """The list of lower and upper bounds of the proxied Parameter.
+        """The list of lower and upper bounds, times the factor.
 
-        This can be used by some optimizers when the Parameter is
+        These are the bounds of the proxied Parameter in the proxy's
+        units. This can be used by some optimizers when the Parameter is
         varied. See FitRecipe.get_bounds_pairs and
         FitRecipe.convert_bounds_to_restraints.
         """
-        return self.par.bounds
+        if self.factor == 1:
+            return self.par.bounds
+        bounds = []
+        for bound in self.par.bounds:
+            bounds.append(self._to_proxy_value(bound))
+        return bounds
 
     @bounds.setter
     def bounds(self, value):
-        self.par.bounds = value
+        parameter_bounds = []
+        for bound in value:
+            parameter_bounds.append(self._to_parameter_value(bound))
+        self.par.bounds = parameter_bounds
         return
 
     @property
@@ -337,23 +362,42 @@ class ParameterProxy(Parameter):
 
     @wraps(Parameter.set_value)
     def set_value(self, val):
-        return self.par.set_value(val)
+        return self.par.set_value(self._to_parameter_value(val))
 
     @wraps(Parameter.get_value)
     def get_value(self):
-        return self.par.get_value()
+        return self._to_proxy_value(self.par.get_value())
 
     @wraps(Parameter.set_constant)
     def set_constant(self, const=True, value=None):
-        return self.par.set_constant(const, value)
+        return self.par.set_constant(const, self._to_parameter_value(value))
 
     @wraps(Parameter.bound_range)
     def bound_range(self, lower_bound=None, upper_bound=None):
-        return self.par.bound_range(lower_bound, upper_bound)
+        return self.par.bound_range(
+            self._to_parameter_value(lower_bound),
+            self._to_parameter_value(upper_bound),
+        )
 
     @wraps(Parameter.bound_window)
     def bound_window(self, lr=0, ur=None):
-        return self.par.bound_window(lr, ur)
+        return self.par.bound_window(
+            self._to_parameter_value(lr), self._to_parameter_value(ur)
+        )
+
+    def _to_parameter_value(self, proxy_value):
+        # Leave None (no value or bound given) and factor 1 untouched, so
+        # an unscaled proxy passes on the very object it is given.
+        if proxy_value is None or self.factor == 1:
+            return proxy_value
+        parameter_value = proxy_value / self.factor
+        return parameter_value
+
+    def _to_proxy_value(self, parameter_value):
+        if parameter_value is None or self.factor == 1:
+            return parameter_value
+        proxy_value = parameter_value * self.factor
+        return proxy_value
 
     def _validate(self):
         """Validate my state.

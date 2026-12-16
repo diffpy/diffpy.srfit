@@ -1520,6 +1520,53 @@ def test_residual_with_restraint_and_points_with_no_weight(
             },
             id="alias-proxy-in-generator",
         ),
+        # C14: A user constrains the background to double_slope, a proxy of
+        # the slope with the factor 2, as Biso is 8 pi^2 times Uiso, so the
+        # background is 6.
+        # Expected: The constraint sets the background, so background's
+        # column is 0, and slope's column gains the background's 2: scale *
+        # x + 2.
+        pytest.param(
+            "line_recipe_with_background_on_scaled_slope",
+            {
+                "scale": [1, 4, 7],
+                "background": [0, 0, 0],
+                "slope": [2, 4, 6],
+                "intercept": [2, 2, 2],
+            },
+            id="scaled-proxy",
+        ),
+        # C15: The generator holds double_slope next to its slope, as
+        # structure parameter sets hold Biso next to Uiso, and a user
+        # constrains the background to double_slope.
+        # Expected: The columns of C14. The generator is asked for the
+        # slope's derivative once, not again for double_slope.
+        pytest.param(
+            "line_recipe_with_generator_scaled_slope",
+            {
+                "scale": [1, 4, 7],
+                "background": [0, 0, 0],
+                "slope": [2, 4, 6],
+                "intercept": [2, 2, 2],
+            },
+            id="scaled-proxy-in-generator",
+        ),
+        # C16: A user refines double_slope, a proxy of the slope with the
+        # factor 2, instead of the slope, as when refining Biso instead of
+        # Uiso.
+        # Expected: The slope moves by half of double_slope, so
+        # double_slope's column is scale * x / 2; the other columns are
+        # those of C1.
+        pytest.param(
+            "line_recipe_with_free_scaled_slope",
+            {
+                "scale": [1, 4, 7],
+                "background": [1, 1, 1],
+                "double_slope": [0, 1, 2],
+                "intercept": [2, 2, 2],
+            },
+            id="free-scaled-proxy",
+        ),
     ],
 )
 def test_compute_jacobian(

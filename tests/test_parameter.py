@@ -14,6 +14,8 @@
 ##############################################################################
 """Tests for the parameter module."""
 
+import re
+
 import numpy as np
 import pytest
 
@@ -93,27 +95,50 @@ def test_set_constant(
     assert actual_value == expected_value
 
 
-# Test that a ParameterProxy has its own name but shares its value with the
-# Parameter it proxies, whichever of the two is changed.
+# Test that a ParameterProxy has its own name and holds the value of the
+# Parameter it proxies times its factor, whichever of the two is changed.
 @pytest.mark.parametrize(
-    "input_changed_object, input_new_value, expected_value",
+    "input_factor, input_changed_object, input_new_value, "
+    "expected_parameter_value, expected_proxy_value",
     [
-        # C1: Neither the Parameter nor the proxy is changed.
+        # C1: The proxy has the default factor 1, and neither the Parameter
+        # nor the proxy is changed.
         # Expected: Both have the initial value 3.14.
-        (None, None, 3.14),
-        # C2: The value of the Parameter is changed to 2.3.
+        (1.0, None, None, 3.14, 3.14),
+        # C2: The proxy has the default factor 1, and the value of the
+        # Parameter is changed to 2.3.
         # Expected: Both have the value 2.3.
-        ("parameter", 2.3, 2.3),
-        # C3: The value of the proxy is changed to 3.2.
+        (1.0, "parameter", 2.3, 2.3, 2.3),
+        # C3: The proxy has the default factor 1, and the value of the proxy
+        # is changed to 3.2.
         # Expected: Both have the value 3.2.
-        ("proxy", 3.2, 3.2),
+        (1.0, "proxy", 3.2, 3.2, 3.2),
+        # C4: The proxy has the factor 2, and neither the Parameter nor the
+        # proxy is changed.
+        # Expected: The Parameter has the initial value 3.14 and the proxy
+        # twice that, 6.28.
+        (2.0, None, None, 3.14, 6.28),
+        # C5: The proxy has the factor 2, and the value of the Parameter is
+        # changed to 2.3.
+        # Expected: The Parameter has the value 2.3 and the proxy twice
+        # that, 4.6.
+        (2.0, "parameter", 2.3, 2.3, 4.6),
+        # C6: The proxy has the factor 2, and the value of the proxy is
+        # changed to 3.2.
+        # Expected: The proxy has the value 3.2 and the Parameter half of
+        # that, 1.6.
+        (2.0, "proxy", 3.2, 1.6, 3.2),
     ],
 )
 def test_parameter_proxy(
-    input_changed_object, input_new_value, expected_value
+    input_factor,
+    input_changed_object,
+    input_new_value,
+    expected_parameter_value,
+    expected_proxy_value,
 ):
     parameter = Parameter("l", 3.14)
-    proxy = ParameterProxy("l2", parameter)
+    proxy = ParameterProxy("l2", parameter, factor=input_factor)
     changeable_objects = {"parameter": parameter, "proxy": proxy}
     if input_changed_object is not None:
         changeable_objects[input_changed_object].value = input_new_value
@@ -126,8 +151,116 @@ def test_parameter_proxy(
         proxy.get_value(),
         proxy.value,
     ]
-    expected_values = [expected_value] * 4
+    expected_values = [
+        expected_parameter_value,
+        expected_parameter_value,
+        expected_proxy_value,
+        expected_proxy_value,
+    ]
     assert actual_values == expected_values
+
+
+# Test that the bounds of a ParameterProxy with the factor 2 are those of
+# the Parameter it proxies times 2, whichever of the two bound_range is
+# called on.
+@pytest.mark.parametrize(
+    "input_changed_object, input_lower_bound, input_upper_bound, "
+    "expected_parameter_bounds, expected_proxy_bounds",
+    [
+        # C1: bound_range(0, 4) is called on the proxy.
+        # Expected: The proxy's bounds are [0, 4] and the Parameter's are
+        # half of those, [0, 2].
+        ("proxy", 0, 4, [0, 2], [0, 4]),
+        # C2: bound_range(0, 1) is called on the Parameter.
+        # Expected: The Parameter's bounds are [0, 1] and the proxy's are
+        # twice those, [0, 2].
+        ("parameter", 0, 1, [0, 1], [0, 2]),
+        # C3: bound_range(2, None) is called on the proxy, so only the lower
+        # bound is given.
+        # Expected: The proxy's bounds are [2, inf] and the Parameter's are
+        # [1, inf]; the upper bound stays infinite.
+        ("proxy", 2, None, [1, np.inf], [2, np.inf]),
+    ],
+)
+def test_parameter_proxy_bound_range(
+    input_changed_object,
+    input_lower_bound,
+    input_upper_bound,
+    expected_parameter_bounds,
+    expected_proxy_bounds,
+):
+    parameter = Parameter("l", 3.0)
+    proxy = ParameterProxy("l2", parameter, factor=2.0)
+    changeable_objects = {"parameter": parameter, "proxy": proxy}
+    changeable_objects[input_changed_object].bound_range(
+        lower_bound=input_lower_bound, upper_bound=input_upper_bound
+    )
+    actual_parameter_bounds = list(parameter.bounds)
+    actual_proxy_bounds = list(proxy.bounds)
+    assert actual_parameter_bounds == expected_parameter_bounds
+    assert actual_proxy_bounds == expected_proxy_bounds
+
+
+def test_parameter_proxy_bound_window():
+    # Make a proxy with the factor 2 of a Parameter with the value 3, so the
+    # proxy's value is 6.
+    parameter = Parameter("l", 3.0)
+    proxy = ParameterProxy("l2", parameter, factor=2.0)
+    # Set a window of radius 2 around the proxy's value.
+    proxy.bound_window(2)
+    # Expected: The proxy's bounds are [4, 8] and the Parameter's are half
+    # of those, [2, 4].
+    actual_parameter_bounds = list(parameter.bounds)
+    actual_proxy_bounds = list(proxy.bounds)
+    expected_parameter_bounds = [2, 4]
+    expected_proxy_bounds = [4, 8]
+    assert actual_parameter_bounds == expected_parameter_bounds
+    assert actual_proxy_bounds == expected_proxy_bounds
+
+
+def test_parameter_proxy_set_constant():
+    # Make a proxy with the factor 2 of a Parameter with the value 3.
+    parameter = Parameter("l", 3.0)
+    proxy = ParameterProxy("l2", parameter, factor=2.0)
+    # Fix the proxy at the value 4.
+    proxy.set_constant(True, value=4.0)
+    # Expected: The Parameter is constant at half the proxy's value, 2, and
+    # the proxy reads 4.
+    actual_constant_flag = parameter.const
+    actual_values = [parameter.value, proxy.value]
+    expected_constant_flag = True
+    expected_values = [2.0, 4.0]
+    assert actual_constant_flag == expected_constant_flag
+    assert actual_values == expected_values
+
+
+# Test that a ParameterProxy refuses a factor that isn't positive, since a
+# negative factor would swap the lower and upper bounds.
+@pytest.mark.parametrize(
+    "input_factor, expected_error_message",
+    [
+        # C1: The factor is 0.
+        # Expected: A ValueError that says the factor must be positive.
+        (
+            0.0,
+            "The factor of ParameterProxy 'l2' is 0.0, but it must be "
+            "positive. Give a factor greater than 0.",
+        ),
+        # C2: The factor is -1.
+        # Expected: A ValueError that says the factor must be positive.
+        (
+            -1.0,
+            "The factor of ParameterProxy 'l2' is -1.0, but it must be "
+            "positive. Give a factor greater than 0.",
+        ),
+    ],
+)
+def test_parameter_proxy_factor_not_positive(
+    input_factor, expected_error_message
+):
+    parameter = Parameter("l", 3.0)
+    with pytest.raises(ValueError, match=re.escape(expected_error_message)):
+        ParameterProxy("l2", parameter, factor=input_factor)
 
 
 ACCESSOR_KWARGS = {

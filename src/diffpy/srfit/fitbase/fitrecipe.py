@@ -737,25 +737,32 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
     def _get_parameter_tangents(self):
         """Return the tangent of each Parameter free variables reach."""
         # The tangents are keyed by innermost Parameter (see
-        # _get_innermost_parameter), so that every ParameterProxy of a
-        # Parameter finds the same tangent. A constrained Parameter takes
-        # its constraint's tangent. The columns that reach a constraint with
-        # no derivative rule are returned too.
+        # _get_innermost_parameter_and_factor), so that every
+        # ParameterProxy of a Parameter finds the same tangent, in the
+        # innermost Parameter's units. A constrained Parameter takes its
+        # constraint's tangent. The columns that reach a constraint with no
+        # derivative rule are returned too.
         parameter_tangents = {}
         unresolved_columns = set()
         free_variables = [
             var for var in self._parameters.values() if self.is_free(var)
         ]
         for column, variable in enumerate(free_variables):
-            parameter_tangents[_get_innermost_parameter(variable)] = {
-                column: 1.0
-            }
+            innermost_parameter, factor = _get_innermost_parameter_and_factor(
+                variable
+            )
+            parameter_tangents[innermost_parameter] = {column: 1.0 / factor}
         for con in self._oconstraints:
             tangent, unresolved = _differentiate_with_generators(
                 con.eq, parameter_tangents
             )
             unresolved_columns.update(unresolved)
-            parameter_tangents[_get_innermost_parameter(con.par)] = tangent
+            innermost_parameter, factor = _get_innermost_parameter_and_factor(
+                con.par
+            )
+            parameter_tangents[innermost_parameter] = _scale_tangent(
+                tangent, 1.0 / factor
+            )
         return parameter_tangents, unresolved_columns
 
     def _fill_finite_difference_columns(self, jacobian, columns):
@@ -2042,18 +2049,30 @@ class FitRecipe(_fitrecipe_interface, RecipeOrganizer):
         return
 
 
-def _get_innermost_parameter(parameter):
-    # A ParameterProxy shares its value with the Parameter it wraps, which
-    # can be a proxy itself, so derivatives are tracked for the Parameter at
-    # the end of the chain.
+def _get_innermost_parameter_and_factor(parameter):
+    # A ParameterProxy holds the value of the Parameter it wraps, which can
+    # be a proxy itself, times its factor, so derivatives are tracked for
+    # the Parameter at the end of the chain. Return it, and the product of
+    # the factors on the way, which converts its value to the given
+    # Parameter's.
+    factor = 1.0
     while isinstance(parameter, ParameterProxy):
+        factor *= parameter.factor
         parameter = parameter.par
-    return parameter
+    return parameter, factor
+
+
+def _scale_tangent(tangent, factor):
+    scaled_tangent = {}
+    for column, column_tangent in tangent.items():
+        scaled_tangent[column] = factor * column_tangent
+    return scaled_tangent
 
 
 def _differentiate_with_generators(literal, parameter_tangents):
     # Seed each Parameter in the tree with the tangent of its innermost
-    # Parameter, and each ProfileGenerator with the derivatives it gives.
+    # Parameter, times its proxy factors, and each ProfileGenerator with the
+    # derivatives it gives.
     # The columns of the Parameters a generator leaves out, and of the
     # Parameters of any other ParameterSet operator such as a Calculator,
     # are unresolved. compute_jacobian fills a column that is unresolved
@@ -2063,9 +2082,12 @@ def _differentiate_with_generators(literal, parameter_tangents):
     seed_tangents = {}
     unresolved_columns = set()
     for argument in arguments:
-        tangent = parameter_tangents.get(_get_innermost_parameter(argument))
+        innermost_parameter, factor = _get_innermost_parameter_and_factor(
+            argument
+        )
+        tangent = parameter_tangents.get(innermost_parameter)
         if tangent:
-            seed_tangents[argument] = tangent
+            seed_tangents[argument] = _scale_tangent(tangent, factor)
     for parameter_set in parameter_sets:
         set_tangents = _get_parameter_set_tangents(
             parameter_set, parameter_tangents
@@ -2084,18 +2106,20 @@ def _differentiate_with_generators(literal, parameter_tangents):
 
 def _get_parameter_set_tangents(parameter_set, parameter_tangents):
     # Return the tangent of each of the set's Parameters that free
-    # variables reach, keyed by the set's own Parameter. A Parameter the
-    # set holds under two names, such as "occ" for "occupancy", is kept
-    # once, under the first.
+    # variables reach, keyed by the set's own Parameter, in its units. A
+    # Parameter the set holds under two names, such as "occ" for
+    # "occupancy" or "Biso" for "Uiso", is kept once, under the first.
     set_tangents = {}
     innermost_parameters = set()
     for parameter in parameter_set.iterate_over_parameters():
-        innermost_parameter = _get_innermost_parameter(parameter)
+        innermost_parameter, factor = _get_innermost_parameter_and_factor(
+            parameter
+        )
         tangent = parameter_tangents.get(innermost_parameter)
         if not tangent or innermost_parameter in innermost_parameters:
             continue
         innermost_parameters.add(innermost_parameter)
-        set_tangents[parameter] = tangent
+        set_tangents[parameter] = _scale_tangent(tangent, factor)
     return set_tangents
 
 

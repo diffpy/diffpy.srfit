@@ -925,6 +925,54 @@ def line_recipe_with_generator_slope_alias():
 
 
 @pytest.fixture
+def line_recipe_with_background_on_scaled_slope():
+    """Return ``line_recipe`` with the background constrained to
+    ``double_slope``, a proxy of the slope with the factor 2.
+
+    The free variables are those of ``line_recipe``, and the background
+    is 6, twice the slope's value.
+    """
+    generator = LineGeneratorWithDerivatives()
+    recipe = _build_line_recipe(generator)
+    recipe.add_variable(generator.slope)
+    recipe.add_variable(generator.intercept)
+    double_slope = ParameterProxy("double_slope", generator.slope, factor=2.0)
+    recipe.add_constraint(recipe.data.background, double_slope)
+    return recipe
+
+
+@pytest.fixture
+def line_recipe_with_generator_scaled_slope():
+    """Return ``line_recipe_with_background_on_scaled_slope``, with the
+    generator holding ``double_slope`` next to its slope, as structure
+    parameter sets hold ``Biso`` next to ``Uiso``."""
+    generator = LineGeneratorWithDerivatives()
+    double_slope = ParameterProxy("double_slope", generator.slope, factor=2.0)
+    generator.add_parameter(double_slope)
+    recipe = _build_line_recipe(generator)
+    recipe.add_variable(generator.slope)
+    recipe.add_variable(generator.intercept)
+    recipe.add_constraint(recipe.data.background, double_slope)
+    return recipe
+
+
+@pytest.fixture
+def line_recipe_with_free_scaled_slope():
+    """Return the line recipe with ``double_slope``, a proxy of the
+    slope with the factor 2, free in place of the slope.
+
+    The free variables are ``scale``, ``background``, ``double_slope``
+    (6) and ``intercept``.
+    """
+    generator = LineGeneratorWithDerivatives()
+    recipe = _build_line_recipe(generator)
+    double_slope = ParameterProxy("double_slope", generator.slope, factor=2.0)
+    recipe.add_variable(double_slope)
+    recipe.add_variable(generator.intercept)
+    return recipe
+
+
+@pytest.fixture
 def line_recipe_with_relative_residual(line_recipe):
     """Return ``line_recipe`` with the relative residual equation
     "resv", (eq - y) / sum(y**2)**0.5, where sum(y**2)**0.5 is 3."""
